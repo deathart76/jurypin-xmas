@@ -1,0 +1,882 @@
+// 규칙과 물리. 화면 없이 step() 만 반복 호출해도 한 판이 끝난다.
+// 화면은 이 객체의 상태를 읽고 events 를 가져갈 뿐, 결과에 영향을 주지 않는다.
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./rng.js'), require('./course.js'), require('./roster.js'), require('../vendor/rapier.js'));
+  else (root.XP = root.XP || {}).sim = factory(root.XP.rng, root.XP.course, root.XP.roster, root.RAPIER);
+})(typeof self !== 'undefined' ? self : this, function (rng, courses, roster, rapierModule) {
+  'use strict';
+  const R = rapierModule.default || rapierModule;
+  const { sin, cos, len, clamp, PI, TAU } = rng;
+  const DT = 1 / 60;
+  const GRAVITY = 9; // 눈 속처럼 천천히 떨어져야 눈으로 따라갈 수 있다
+  const DAMPING = 0.9;
+  const MAX_SPEED = 24;
+  const MIX_TIME = 6;
+  const HARD_CAP = 120;
+  const QUOTA = 5;
+  const INTRO = 10; // 첫 공이 결선 장치에 닿은 뒤 흔들기까지
+  const FINAL_R = 0.42;
+  const LABEL_TIME = 1.2;
+
+  // 공 상태
+  const RUN = 0; // 경주 중
+  const POCKET = 1; // 결선 확정
+  const OUT = 2; // 탈락(또는 경기 종료 후 남은 공)
+  const GOAL = 3; // 결승선 통과
+  const GHOST = 4; // 이미 당첨된 사람의 남은 공. 굴러가지만 등수에 세지 않는다.
+
+  // 충돌 그룹: 구제 중인 공은 벽에만 부딪힌다.
+  const G_WALL = 1, G_OBST = 2, G_BALL = 4, G_GIFT = 8;
+  const group = (member, filter) => ((member << 16) | filter) >>> 0;
+  const ALL = G_WALL | G_OBST | G_BALL | G_GIFT;
+  const BALL_GROUPS = group(G_BALL, ALL);
+  const PASS_GROUPS = group(G_BALL, G_WALL);
+
+  let ready = null;
+  const init = () => (ready = ready || R.init());
+
+  class Race {
+    constructor(cfg, seed) {
+      this.cfg = cfg;
+      this.seed = seed >>> 0;
+      this.mode = cfg.mode;
+      const rs = (salt) => rng.stream(this.seed, salt);
+      this.rand = { mixer: rs(rng.SALT.mixer), balloon: rs(rng.SALT.balloon), gift: rs(rng.SALT.gift), runner: rs(rng.SALT.runner), final: rs(rng.SALT.final), plinko: rs(rng.SALT.plinko), rescue: rs(rng.SALT.rescue) };
+
+      // 공 번호를 시드로 섞는다. 번호가 출발 자리이자 동시 판정의 마지막 기준이다.
+      const owners = [];
+      cfg.people.forEach((p, o) => { for (let i = 0; i < p.balls; i++) owners.push(o); });
+      rs(rng.SALT.slot).shuffle(owners);
+      const n = (this.n = owners.length);
+      this.owner = Uint8Array.from(owners);
+      this.course = courses.build(n, cfg.mode, this.seed);
+      this.r = this.course.r;
+      this.state = new Uint8Array(n);
+      this.x = new Float64Array(n);
+      this.y = new Float64Array(n);
+      this.vx = new Float64Array(n);
+      this.vy = new Float64Array(n);
+      this.a = new Float64Array(n);
+      this.pops = new Uint8Array(n); // 풍선에 튕긴 횟수
+      this.best = new Float64Array(n).fill(99); // 지금까지 가장 깊이 내려간 높이
+      this.anchorX = new Float64Array(n);
+      this.stuck = new Float64Array(n); // 진행이 멈춘 시간
+      this.pass = new Float64Array(n); // 일시 통과 남은 시간
+      this.lastX = new Float64Array(n);
+      this.lastY = new Float64Array(n);
+
+      // 당첨 단위: 1인 1상품이면 사람, 중복 허용이면 공
+      this.unit = cfg.allowRepeat ? (b) => b : (b) => this.owner[b];
+      this.units = cfg.allowRepeat ? n : new Set(owners).size;
+      this.prizes = cfg.prizes.map((p, i) => ({ name: p.name, rank: roster.rankOf(cfg, i), ball: -1 }));
+      this.topRank = Math.max(...this.prizes.map((p) => p.rank));
+      this.plinkoMode = cfg.prizeMode === 'plinko';
+      this.quota = Math.min(n, Math.max(2, Math.min(Math.ceil(n / 2), QUOTA)));
+      this.needUnits = Math.min(this.units, this.plinkoMode ? this.prizes.length + 1 : Math.max(2, this.topRank));
+      this.finalType = cfg.finale !== 'auto' ? cfg.finale : this.rand.final.next() < 0.5 ? 'ship' : 'wheel';
+
+      this.t = 0;
+      this.stepN = 0;
+      this.phase = 'mix'; // mix → race → (pocket → final) → (plinko) → done
+      this.phaseT = 0;
+      this.events = [];
+      this.winners = []; // {ball, prize, rank}
+      this.order = []; // 결승선 통과 순서(공 번호)
+      this.rankCount = 0;
+      this.pocket = [];
+      this.fallen = []; // 결선에서 떨어진 순서
+      this.once = {};
+      this.stats = { nudge: 0, hammer: 0, ghost: 0, carry: 0, escape: 0, hardCap: false, zone: {} };
+      this.balloons = [];
+      this.gifts = [];
+      this.runners = [];
+      this.nextBalloon = 0;
+      this.nextGift = 0;
+      this.giftSide = 0;
+      this.laneAt = this.course.lanes.map((_, i) => 1 + i * 1.1);
+      this.plinko = { queue: [], live: [], next: 0, labels: [], shift: 0, shiftAt: 0, landed: [] };
+      this.slatOpen = 0;
+      this.final = { t0: -1, stage: -1, angle: 0, phase: 0, amp: 0, spin: 0, holes: [], rail: 2, stopAt: -1, spinV: 0 };
+      this.few = n < 12;
+      this.buildWorld();
+    }
+
+    emit(type, data) {
+      this.events.push(Object.assign({ type, t: this.t }, data));
+    }
+    first(type, data) {
+      if (this.once[type]) return;
+      this.once[type] = true;
+      this.emit(type, data);
+    }
+
+    /* ── 판 만들기 ───────────────────────────────────────── */
+    buildWorld() {
+      const c = this.course;
+      const w = (this.world = new R.World({ x: 0, y: -GRAVITY }));
+      w.timestep = DT;
+      this.queue = new R.EventQueue(true);
+      this.hitOf = new Map(); // collider handle → 소리·반짝임 대상
+      const MAX = R.CoefficientCombineRule.Max;
+      const wallGroups = group(G_WALL, ALL);
+      const obstGroups = group(G_OBST, ALL);
+      const segment = (x1, y1, x2, y2, th, body, back) => {
+        const dx = x2 - x1, dy = y2 - y1, l = len(dx, dy);
+        // 회전각 대신 방향 벡터로 볼록 껍질을 만들면 삼각함수가 필요 없다.
+        const nx = (-dy / l) * th, ny = (dx / l) * th;
+        // back: 맵 바깥쪽으로 더하는 두께. 무거운 선물에 눌려도 벽을 통과하지 못하게 한다.
+        const out = back ? (nx * (x1 + x2) >= 0 ? 1 : -1) * (back / th) : 0;
+        const p = 1 + Math.max(0, out), q = 1 + Math.max(0, -out);
+        const d = R.ColliderDesc.convexHull(new Float32Array([x1 + nx * p, y1 + ny * p, x2 + nx * p, y2 + ny * p, x2 - nx * q, y2 - ny * q, x1 - nx * q, y1 - ny * q]));
+        return w.createCollider(d.setFriction(0.05).setRestitution(0.35).setRestitutionCombineRule(MAX).setCollisionGroups(wallGroups), body);
+      };
+      this.segment = segment;
+      for (const s of c.walls) segment(s[0], s[1], s[2], s[3], 0.25, undefined, s[1] === s[3] ? 0 : 1);
+      for (const q of c.roofs) segment(q[0], q[1], q[2], q[3], 0.25).setFriction(0.03);
+      for (const l of c.ledges) {
+        const d = R.ColliderDesc.convexHull(new Float32Array([l.x, l.y + l.h / 2, l.x - l.side * l.w, l.y - l.h / 2, l.x, l.y - l.h / 2]));
+        w.createCollider(d.setFriction(0.02).setRestitution(0.5).setRestitutionCombineRule(MAX).setCollisionGroups(wallGroups));
+      }
+      const pin = (p, i, kind) => {
+        const col = w.createCollider(
+          R.ColliderDesc.ball(p.r).setTranslation(p.x, p.y).setFriction(0.05).setRestitution(p.rest === undefined ? 0.55 : p.rest)
+            .setRestitutionCombineRule(MAX).setCollisionGroups(obstGroups).setActiveEvents(R.ActiveEvents.COLLISION_EVENTS));
+        this.hitOf.set(col.handle, { kind, i });
+      };
+      c.pins.forEach((p, i) => pin(p, i, 'pin'));
+      c.bumps.forEach((p, i) => pin(Object.assign({ rest: 0.9 }, p), i, 'bump'));
+      c.plinko.pins.forEach((p, i) => pin(p, i, 'peg'));
+
+      const mover = (x, y) => w.createRigidBody(R.RigidBodyDesc.kinematicPositionBased().setTranslation(x, y));
+      const obst = (desc, body, rest) => w.createCollider(desc.setFriction(0.05).setRestitution(rest).setRestitutionCombineRule(MAX).setCollisionGroups(obstGroups), body);
+      this.mixers = c.mixers.map((m) => {
+        const body = mover(m.x, m.y);
+        obst(R.ColliderDesc.cuboid(m.arm, 0.16), body, 0.5);
+        obst(R.ColliderDesc.cuboid(0.16, m.arm), body, 0.5);
+        return { body, angle: 0 };
+      });
+      this.stars = c.stars.map((s) => {
+        const body = mover(s.x, s.y);
+        const pt = (k, r) => [r * cos(PI / 2 + (k * PI) / 5), r * sin(PI / 2 + (k * PI) / 5)];
+        const core = [];
+        for (let k = 0; k < 5; k++) {
+          const a = pt(k * 2 - 1, s.r * 0.45), b = pt(k * 2, s.r), d = pt(k * 2 + 1, s.r * 0.45);
+          core.push(...a);
+          obst(R.ColliderDesc.convexHull(new Float32Array([...a, ...b, ...d, 0, 0])), body, 0.45);
+        }
+        obst(R.ColliderDesc.convexHull(new Float32Array(core)), body, 0.45);
+        return { body, angle: s.phase * TAU };
+      });
+      this.rotor = { body: mover(c.rotor.x, c.rotor.y), angle: 0 };
+      for (let k = 0; k < 3; k++) obst(R.ColliderDesc.cuboid(c.rotor.arm, 0.12).setRotation((k * PI) / 3), this.rotor.body, 0.3);
+      this.slats = c.slats.map((s) => {
+        const body = mover(s.x, s.y);
+        w.createCollider(R.ColliderDesc.cuboid(s.half, 0.14).setFriction(0.05).setRestitution(0.3).setCollisionGroups(wallGroups), body);
+        return { body, angle: 0 };
+      });
+      for (const s of c.santas) obst(R.ColliderDesc.ball(1.25).setTranslation(s.x, s.y), undefined, 0.8);
+      if (c.mode !== 'last') {
+        // 결승 깔때기 위를 오가는 사탕지팡이: 막판 순위를 한 번 더 흔든다.
+        this.cane = { body: mover(0, c.Y.funnel - 1), x: 0 };
+        obst(R.ColliderDesc.capsule(1.1, 0.22), this.cane.body, 0.9);
+      }
+
+      // 결선 대기 공간과 장치
+      const p = c.pocket;
+      this.pocketWalls = [];
+      if (c.mode === 'last') {
+        for (const s of [-1, 1]) {
+          this.pocketWalls.push(segment(s * p.hw, p.top, s * p.hw, p.bottom, 0.2));
+          this.pocketWalls.push(segment(s * c.chimney, p.top, s * p.hw, p.top, 0.2));
+        }
+        this.pocketFloor = segment(-p.hw, p.bottom, p.hw, p.bottom, 0.2);
+        this.lid = segment(-c.chimney - 0.2, p.top, c.chimney + 0.2, p.top, 0.2);
+        this.lid.setEnabled(false);
+        for (const s of [-1, 1]) segment(s * c.HW, c.Y.gate - 3, s * c.HW, c.Y.water - 4, 0.25);
+        if (this.finalType === 'ship') this.buildShip();
+        else this.buildWheel();
+      }
+
+      const k = c.plinko;
+      for (const s of [-1, 1]) segment(s * k.hw, k.top + 4, s * k.hw, k.bottom, 0.2);
+      segment(-k.hw, k.bottom, k.hw, k.bottom, 0.2);
+      for (const x of k.dividers) {
+        w.createCollider(R.ColliderDesc.capsule((k.lock - k.bottom) / 2 - 0.1, 0.1).setTranslation(x, (k.lock + k.bottom) / 2).setFriction(0.02).setRestitution(0.3).setCollisionGroups(wallGroups));
+      }
+
+      // 공: 천장 아래에 줄 맞춰 놓으면 교반 장치 위로 쏟아진다.
+      this.balls = [];
+      const gap = this.r * 2.1;
+      const perRow = Math.floor((c.ROOM * 2 - 1.2) / gap);
+      const colliders = (this.colliders = []);
+      for (let i = 0; i < this.n; i++) {
+        const row = Math.floor(i / perRow);
+        const inRow = Math.min(perRow, this.n - row * perRow);
+        this.x[i] = ((i % perRow) - (inRow - 1) / 2) * gap + (row % 2 ? this.r * 0.4 : 0);
+        this.y[i] = 0.8 + row * gap;
+        const body = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(this.x[i], this.y[i]).setLinearDamping(DAMPING).setAngularDamping(0.6).setCcdEnabled(true).setCanSleep(false));
+        colliders.push(w.createCollider(R.ColliderDesc.ball(this.r).setRestitution(0.42).setFriction(0.08).setDensity(1).setCollisionGroups(BALL_GROUPS), body));
+        this.balls.push(body);
+      }
+    }
+
+    buildShip() {
+      const s = this.course.ship;
+      const w = this.world;
+      const body = (this.device = w.createRigidBody(R.RigidBodyDesc.kinematicPositionBased().setTranslation(s.x, s.y)));
+      const deckY = (x) => -s.depth + s.arc - Math.sqrt(s.arc * s.arc - x * x);
+      const parts = 10;
+      for (let i = 0; i < parts; i++) {
+        const x1 = -s.half + (i * 2 * s.half) / parts, x2 = x1 + (2 * s.half) / parts;
+        this.segment(x1, deckY(x1), x2, deckY(x2), 0.16, body).setFriction(0.25);
+      }
+      // 난간은 높은 안전 그물 → 난간 → 낮은 난간 → 없음 순으로 내려간다.
+      const top = deckY(s.half);
+      this.rails = [6, 1.1, 0.5].map((h) => [-1, 1].map((side) => this.segment(side * s.half, top - 0.1, side * (s.half + 0.12 * h), top + h, 0.12, body)));
+      this.setRail(0);
+    }
+    setRail(level) {
+      this.final.rail = level;
+      this.rails.forEach((pair, i) => pair.forEach((col) => col.setEnabled(i === level)));
+    }
+
+    buildWheel() {
+      const c = this.course.wheel;
+      const body = (this.device = this.world.createRigidBody(R.RigidBodyDesc.kinematicPositionBased().setTranslation(c.x, c.y)));
+      this.rim = [];
+      for (let i = 0; i < c.segs; i++) {
+        const a = (i / c.segs) * TAU, b = ((i + 1.04) / c.segs) * TAU;
+        this.rim.push(this.segment(c.r * cos(a), c.r * sin(a), c.r * cos(b), c.r * sin(b), 0.2, body));
+      }
+      this.final.holes = this.rim.map((_, i) => Math.abs(i + 0.5 - c.segs / 4) < c.segs / 8); // 위쪽 입구
+      // 안쪽 막대: 공을 끌어올렸다 떨어뜨린다.
+      this.paddles = [];
+      for (let k = 0; k < 4; k++) {
+        const a = (k / 4) * TAU + 0.2;
+        this.paddles.push(this.segment(c.r * cos(a), c.r * sin(a), (c.r - 1.3) * cos(a), (c.r - 1.3) * sin(a), 0.12, body));
+      }
+      this.paddles.forEach((p) => p.setEnabled(false));
+      this.applyHoles();
+    }
+    applyHoles() {
+      this.rim.forEach((col, i) => col.setEnabled(!this.final.holes[i]));
+    }
+
+    /* ── 한 스텝 ─────────────────────────────────────────── */
+    step() {
+      if (this.phase === 'done' && this.phaseT > 12) return;
+      this.t = ++this.stepN * DT;
+      this.phaseT += DT;
+      this.moveDevices();
+      this.world.step(this.queue);
+      this.readBalls();
+      this.queue.drainCollisionEvents((a, b, on) => {
+        if (!on) return;
+        const hit = this.hitOf.get(a) || this.hitOf.get(b);
+        if (hit) this.emit('hit', hit);
+      });
+      if (this.phase === 'mix' && this.t >= MIX_TIME) {
+        this.setPhase('race');
+        this.emit('open');
+      }
+      if (this.phase === 'race') {
+        this.updateBalloons();
+        this.updateGifts();
+        this.updateRunners();
+        this.checkGate();
+        this.rescue();
+        if (this.phase === 'race' && this.t >= HARD_CAP) this.forceFinish();
+      } else {
+        if (this.gifts.length || this.runners.length || this.balloons.length) this.clearProps();
+        if (this.phase === 'pocket' || this.phase === 'final') this.updateFinal();
+        else if (this.phase === 'plinko') this.updatePlinko();
+      }
+    }
+    setPhase(name) {
+      this.phase = name;
+      this.phaseT = 0;
+      this.emit('phase', { name });
+    }
+
+    readBalls() {
+      const c = this.course;
+      for (let i = 0; i < this.n; i++) {
+        const s = this.state[i];
+        if (s === OUT || s === GOAL) continue;
+        const b = this.balls[i];
+        const p = b.translation();
+        const v = b.linvel();
+        let vx = v.x, vy = v.y;
+        const speed = len(vx, vy);
+        if (speed > MAX_SPEED) {
+          vx *= MAX_SPEED / speed;
+          vy *= MAX_SPEED / speed;
+          b.setLinvel({ x: vx, y: vy }, true);
+        }
+        this.x[i] = p.x;
+        this.y[i] = p.y;
+        this.vx[i] = vx;
+        this.vy[i] = vy;
+        this.a[i] = b.rotation();
+        // 맵 이탈: 마지막 정상 위치로 되돌리고 기록한다.
+        if (s === RUN || s === GHOST) {
+          const limit = p.y > c.Y.floor ? c.ROOM : c.HW;
+          if (!(Math.abs(p.x) < limit + 0.1) || p.y > c.Y.hopper + 0.3) {
+            this.stats.escape++;
+            this.place(i, this.lastX[i] * 0.95, this.lastY[i]);
+          } else {
+            this.lastX[i] = p.x;
+            this.lastY[i] = p.y;
+          }
+        }
+      }
+    }
+    place(i, x, y, vx, vy) {
+      this.balls[i].setTranslation({ x, y }, true);
+      this.balls[i].setLinvel({ x: vx || 0, y: vy || 0 }, true);
+      this.x[i] = x;
+      this.y[i] = y;
+    }
+    push(i, vx, vy) {
+      this.balls[i].setLinvel({ x: vx, y: vy }, true);
+      this.vx[i] = vx;
+      this.vy[i] = vy;
+    }
+    // 판에서 빼낸다. 화면은 마지막 위치에서 눈가루로 흩어지게 그린다.
+    remove(i, state) {
+      this.state[i] = state;
+      this.balls[i].setEnabled(false);
+    }
+
+    moveDevices() {
+      const c = this.course;
+      const turn = (o, spin) => {
+        o.angle += spin * DT;
+        o.body.setNextKinematicRotation(o.angle);
+      };
+      if (this.phase === 'mix' || this.phase === 'race') {
+        // 교반 장치는 천천히 돌기 시작해 세지다가, 중간에 한 번 방향을 바꾼다.
+        const t = this.t;
+        const k = t < 1 ? t : t < 3.2 ? 1 : t < 3.8 ? 1 - (t - 3.2) / 0.3 : -1;
+        this.mixers.forEach((m, i) => turn(m, c.mixers[i].spin * k));
+        this.stars.forEach((s, i) => turn(s, c.stars[i].spin));
+        turn(this.rotor, c.rotor.spin);
+        if (this.phase === 'race' && this.slatOpen < 1) {
+          this.slatOpen = Math.min(1, this.slatOpen + DT / 0.55);
+          this.slats.forEach((s, i) => {
+            s.angle = c.slats[i].side * this.slatOpen * (PI / 2);
+            s.body.setNextKinematicRotation(s.angle);
+          });
+        }
+        if (this.cane) {
+          this.cane.x = 7 * sin((this.t / 3.2) * TAU);
+          this.cane.body.setNextKinematicTranslation({ x: this.cane.x, y: c.Y.funnel - 1 });
+        }
+      }
+      for (const g of this.runners) {
+        g.x += g.v * DT;
+        g.body.setNextKinematicTranslation({ x: g.x, y: g.y + 0.25 * sin(this.t * 6 + g.id) });
+      }
+    }
+
+    /* ── 장애물 ──────────────────────────────────────────── */
+    lead() {
+      let y = 99;
+      for (let i = 0; i < this.n; i++) if (this.state[i] === RUN && this.y[i] < y) y = this.y[i];
+      return y;
+    }
+    updateBalloons() {
+      const Y = this.course.Y;
+      if (!this.once.balloonStart) {
+        if (this.lead() > Y.stars) return;
+        this.first('balloonStart');
+        this.nextBalloon = this.t;
+      }
+      if (this.t >= this.nextBalloon) {
+        this.nextBalloon = this.t + (this.few ? 0.9 : 0.5) * this.rand.balloon.range(0.8, 1.3);
+        const prev = this.balloons.length ? this.balloons[this.balloons.length - 1].x : 99;
+        let x = this.rand.balloon.range(-10.3, 10.3);
+        if (Math.abs(x - prev) < 3) x += x > 0 ? -5 : 5;
+        this.balloons.push({ id: this.stepN, x, y: Y.santa - 0.5, r: 0.95, v: this.rand.balloon.range(2.2, 3.1), hue: this.rand.balloon.int(3) });
+      }
+      const keep = [];
+      for (const b of this.balloons) {
+        b.y += b.v * DT;
+        if (b.y > Y.open + 0.4) {
+          this.emit('pop', { x: b.x, y: b.y, hue: b.hue, quiet: true });
+          continue;
+        }
+        let hit = false;
+        for (let i = 0; i < this.n; i++) {
+          if (this.state[i] !== RUN && this.state[i] !== GHOST) continue;
+          const dx = this.x[i] - b.x, dy = this.y[i] - b.y, d = len(dx, dy);
+          if (d < b.r + this.r && this.pops[i] < 3) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) {
+          keep.push(b);
+          continue;
+        }
+        // 터지면서 가까운 공을 바깥으로 크게 튕긴다.
+        for (let i = 0; i < this.n; i++) {
+          if (this.state[i] !== RUN && this.state[i] !== GHOST) continue;
+          const dx = this.x[i] - b.x, dy = this.y[i] - b.y, d = len(dx, dy) || 1;
+          if (d > b.r + this.r + 0.7 || this.pops[i] >= 3) continue;
+          const k = d < b.r + this.r ? 13 : 7;
+          this.pops[i]++;
+          this.push(i, (dx / d) * k, Math.max(5.5, (dy / d) * k));
+        }
+        this.emit('pop', { x: b.x, y: b.y, hue: b.hue });
+      }
+      this.balloons = keep;
+    }
+    updateGifts() {
+      const c = this.course;
+      const near = this.once.santaStart || this.lead() < c.Y.santa + 5;
+      if (!near) return;
+      if (!this.once.santaStart) {
+        this.first('santaStart');
+        this.nextGift = this.t + 0.3;
+      }
+      if (this.t >= this.nextGift && this.gifts.length < 8) {
+        const s = c.santas[this.giftSide];
+        this.giftSide ^= 1;
+        this.nextGift = this.t + (this.few ? 1.3 : 0.7) * this.rand.gift.range(0.85, 1.2);
+        const vx = -s.side * this.rand.gift.range(6, 12), vy = this.rand.gift.range(2, 7);
+        const x = s.x - s.side * 1.9, y = s.y + 0.9;
+        const size = this.rand.gift.range(0.42, 0.62);
+        const body = this.world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(x, y).setLinvel(vx, vy).setAngvel(this.rand.gift.range(-7, 7)).setCcdEnabled(true));
+        this.world.createCollider(R.ColliderDesc.cuboid(size, size).setDensity(1.4).setRestitution(0.5).setFriction(0.2).setCollisionGroups(group(G_GIFT, ALL)), body);
+        this.gifts.push({ id: this.stepN, body, size, until: this.t + 4, x, y, a: 0, hue: this.rand.gift.int(4) });
+        this.emit('throw', { side: s.side });
+      }
+      this.gifts = this.gifts.filter((g) => {
+        const p = g.body.translation();
+        g.x = p.x;
+        g.y = p.y;
+        g.a = g.body.rotation();
+        if (this.t < g.until && p.y > c.Y.slope + 3 && Math.abs(p.x) < c.HW + 1) return true;
+        this.world.removeRigidBody(g.body);
+        this.emit('giftGone', { x: g.x, y: g.y });
+        return false;
+      });
+    }
+    updateRunners() {
+      const c = this.course;
+      if (!this.once.santaStart) return;
+      c.lanes.forEach((y, i) => {
+        this.laneAt[i] -= DT;
+        if (this.laneAt[i] > 0) return;
+        this.laneAt[i] = this.rand.runner.range(2.2, 4.4) * (this.few ? 1.6 : 1);
+        const dir = this.rand.runner.sign();
+        const x = -dir * (c.HW + 1.8);
+        const body = this.world.createRigidBody(R.RigidBodyDesc.kinematicPositionBased().setTranslation(x, y));
+        const col = this.world.createCollider(R.ColliderDesc.roundCuboid(0.55, 0.3, 0.3).setRestitution(0.85).setRestitutionCombineRule(R.CoefficientCombineRule.Max).setFriction(0.02).setCollisionGroups(group(G_OBST, ALL)), body);
+        this.runners.push({ id: this.stepN + i, body, col, x, y, v: dir * this.rand.runner.range(4.2, 6.2) });
+      });
+      this.runners = this.runners.filter((g) => {
+        // 벽 가까이에서는 충돌을 꺼서 공이 벽에 눌려 빠져나가지 않게 한다.
+        g.col.setEnabled(Math.abs(g.x) < c.HW - 2.2);
+        if (g.x * g.v < 0 || Math.abs(g.x) < c.HW + 2) return true;
+        this.world.removeRigidBody(g.body);
+        return false;
+      });
+    }
+    clearProps() {
+      for (const g of this.gifts) {
+        this.world.removeRigidBody(g.body);
+        this.emit('giftGone', { x: g.x, y: g.y });
+      }
+      for (const g of this.runners) this.world.removeRigidBody(g.body);
+      for (const b of this.balloons) this.emit('pop', { x: b.x, y: b.y, hue: b.hue, quiet: true });
+      this.gifts = [];
+      this.runners = [];
+      this.balloons = [];
+    }
+
+    /* ── 커트라인과 결승선 ───────────────────────────────── */
+    checkGate() {
+      const line = this.course.Y.gate - this.r - 0.25;
+      const cross = [];
+      for (let i = 0; i < this.n; i++) if ((this.state[i] === RUN || this.state[i] === GHOST) && this.y[i] < line) cross.push(i);
+      if (!cross.length) return;
+      cross.sort((a, b) => this.y[a] - this.y[b] || a - b); // 같은 스텝이면 더 깊은 공 먼저
+      for (const i of cross) {
+        if (this.phase !== 'race') return;
+        if (this.mode === 'last') {
+          this.enterPocket(i);
+        } else {
+          this.arrive(i);
+        }
+      }
+    }
+    enterPocket(i) {
+      this.state[i] = POCKET;
+      this.pocket.push(i);
+      this.emit('enter', { ball: i, count: this.pocket.length, quota: this.quota });
+      const units = new Set(this.pocket.map(this.unit)).size;
+      if (this.pocket.length >= this.quota && units >= this.needUnits) this.closeGate();
+    }
+    closeGate() {
+      this.lid.setEnabled(true);
+      for (let i = 0; i < this.n; i++) if (this.state[i] === RUN) this.remove(i, OUT);
+      this.finalR = Math.min(FINAL_R, Math.max(this.r, 1.35 / Math.sqrt(this.pocket.length)));
+      this.setPhase('pocket');
+      this.emit('close', { balls: this.pocket.slice() });
+    }
+    arrive(i) {
+      const ghost = this.state[i] === GHOST;
+      this.remove(i, GOAL);
+      this.order.push(i);
+      if (!ghost) this.rankCount++;
+      this.emit('arrive', { ball: i, rank: ghost ? 0 : this.rankCount });
+      if (!ghost) {
+        const prize = this.prizes.find((p) => p.ball < 0 && p.rank === this.rankCount);
+        if (prize) this.award(prize, i);
+      }
+      const left = this.prizes.filter((p) => p.ball < 0);
+      if (!left.length) return this.endRace();
+      // 남은 공이 모두 유령이 되어 등수가 비면, 늦게 도착한 순서로 남은 상품을 채운다.
+      if (!this.state.some((s) => s === RUN)) this.fillLeft();
+    }
+    award(prize, i) {
+      prize.ball = i;
+      this.winners.push({ ball: i, owner: this.owner[i], prize: this.plinkoMode ? null : prize.name, rank: prize.rank });
+      this.emit('award', { ball: i, rank: prize.rank, prize: this.plinkoMode ? null : prize.name });
+      if (this.cfg.allowRepeat) return;
+      for (let j = 0; j < this.n; j++) if (this.state[j] === RUN && this.owner[j] === this.owner[i]) this.state[j] = GHOST;
+    }
+    fillLeft() {
+      const won = new Set(this.winners.map((w) => this.unit(w.ball)));
+      const late = this.order.slice().reverse().filter((b) => {
+        const u = this.unit(b);
+        if (won.has(u)) return false;
+        won.add(u);
+        return true;
+      });
+      for (const p of this.prizes.filter((q) => q.ball < 0).sort((a, b) => b.rank - a.rank)) if (late.length) this.award(p, late.shift());
+      this.endRace();
+    }
+    // 시간 상한: 아래에 있는 공부터 도착한 것으로 친다.
+    forceFinish() {
+      this.stats.hardCap = true;
+      this.emit('blizzard');
+      const rest = [];
+      for (let i = 0; i < this.n; i++) if (this.state[i] === RUN || this.state[i] === GHOST) rest.push(i);
+      rest.sort((a, b) => this.y[a] - this.y[b] || a - b);
+      for (const i of rest) {
+        if (this.phase !== 'race') return;
+        if (this.mode === 'last') {
+          this.place(i, this.rand.rescue.range(-2, 2), this.course.Y.pocket + 1.2);
+          this.enterPocket(i);
+        } else this.arrive(i);
+      }
+    }
+    endRace() {
+      for (let i = 0; i < this.n; i++) if (this.state[i] === RUN || this.state[i] === GHOST) this.remove(i, OUT);
+      this.emit('raceOver');
+      if (this.plinkoMode) this.startPlinko(this.winners.map((w) => w.ball));
+      else this.finish();
+    }
+    finish() {
+      this.winners.sort((a, b) => a.rank - b.rank);
+      this.setPhase('done');
+      this.emit('win', { winners: this.winners.slice() });
+    }
+
+    /* ── 정체 구제 ───────────────────────────────────────── */
+    rescue() {
+      const c = this.course;
+      const rd = this.rand.rescue;
+      if (this.t < MIX_TIME + 3) {
+        this.best.set(this.y);
+        return;
+      }
+      for (let i = 0; i < this.n; i++) {
+        if (this.state[i] !== RUN && this.state[i] !== GHOST) continue;
+        if (this.pass[i] > 0) {
+          this.pass[i] -= DT;
+          if (this.pass[i] <= 0) this.colliders[i].setCollisionGroups(BALL_GROUPS);
+        }
+        // 풍선에 튕겨 올라간 공은 거기서부터 다시 센다.
+        // 경사로를 따라 옆으로 흐르는 것도 진행으로 본다.
+        if (this.y[i] < this.best[i] - 0.5 || this.y[i] > this.best[i] + 5 || Math.abs(this.x[i] - this.anchorX[i]) > 2.5) {
+          this.best[i] = this.y[i];
+          this.anchorX[i] = this.x[i];
+          this.stuck[i] = 0;
+          continue;
+        }
+        const before = this.stuck[i];
+        const s = (this.stuck[i] = before + DT);
+        const passed = (at) => before < at && s >= at;
+        // 굴뚝 앞 줄서기는 정상이다. 거기서는 기다리는 시간을 늘려 준다.
+        const k = this.y[i] < c.Y.funnel ? 2 : 1;
+        const dir = this.x[i] > 0 ? -1 : 1;
+        if (passed(2.5 * k)) {
+          this.push(i, rd.range(-2.5, 2.5), rd.range(1, 2.5));
+          this.stats.nudge++;
+          this.emit('nudge', { ball: i });
+        } else if (passed(4.5 * k)) {
+          this.push(i, dir * rd.range(3, 5), 4.5);
+          this.stats.hammer++;
+          this.emit('hammer', { ball: i });
+        } else if (passed(7.5 * k)) {
+          this.pass[i] = 0.5;
+          this.colliders[i].setCollisionGroups(PASS_GROUPS);
+          this.push(i, 0, -5);
+          this.stats.ghost++;
+          this.emit('melt', { ball: i });
+        } else if (passed(10.5 * k)) {
+          const next = c.zones.map((z) => z.y).find((y) => y < this.y[i] - 1);
+          const y = next === undefined || next < c.Y.funnel ? c.Y.funnel + 1 : next - 0.8;
+          this.place(i, rd.range(-8, 8), y);
+          this.best[i] = y;
+          this.stuck[i] = 0;
+          this.stats.carry++;
+          this.emit('carry', { ball: i });
+        }
+      }
+    }
+
+    /* ── 결선 ────────────────────────────────────────────── */
+    updateFinal() {
+      const c = this.course;
+      const f = this.final;
+      if (this.phase === 'pocket') {
+        // 결선 진출 공을 키워 멀리서도 보이게 한다.
+        const k = clamp((this.phaseT - 0.6) / 1, 0, 1);
+        const r = this.r + (this.finalR - this.r) * k;
+        for (const i of this.pocket) this.colliders[i].setRadius(r);
+        this.ballR = r;
+        if (this.phaseT >= 3.2) {
+          this.pocketFloor.setEnabled(false);
+          this.setPhase('final');
+          this.emit('drop');
+        }
+        return;
+      }
+      if (this.phaseT > 3 && this.pocketWalls.length) {
+        this.pocketWalls.forEach((col) => col.setEnabled(false));
+        this.lid.setEnabled(false);
+        this.pocketWalls = [];
+      }
+      const alive = this.pocket.filter((i) => this.state[i] === POCKET);
+      if (f.t0 < 0) {
+        const reach = this.finalType === 'ship' ? c.ship.y - c.ship.depth + 1.8 : c.wheel.y - 3;
+        if (alive.some((i) => this.y[i] < reach) || this.phaseT > 4) {
+          f.t0 = this.t;
+          this.setStage(0);
+        }
+      } else {
+        const e = this.t - f.t0;
+        const stage = e < INTRO ? 0 : e < INTRO + 8 ? 1 : e < INTRO + 16 ? 2 : e < INTRO + 24 ? 3 : 4;
+        if (stage !== f.stage) this.setStage(stage);
+      }
+      if (this.finalType === 'ship') this.moveShip();
+      else this.moveWheel();
+
+      // 물에 빠진 공. 소개 시간에는 구조 튜브가 다시 올려 준다.
+      const wet = alive.filter((i) => this.y[i] < c.Y.water);
+      wet.sort((a, b) => this.y[a] - this.y[b] || a - b);
+      for (const i of wet) {
+        if (this.phase !== 'final') return;
+        if (f.stage < 1) {
+          this.place(i, this.rand.final.range(-1.5, 1.5), c.Y.pivot - 1.5);
+          this.emit('lifebuoy', { ball: i });
+          continue;
+        }
+        this.drown(i);
+      }
+    }
+    drown(i) {
+      this.remove(i, OUT);
+      this.fallen.push(i);
+      const rest = this.pocket.filter((b) => this.state[b] === POCKET);
+      const units = new Set(rest.map(this.unit));
+      const gone = !units.has(this.unit(i)); // 이 사람의 마지막 공이었는가
+      this.emit('splash', { ball: i, x: this.x[i], left: units.size, gone });
+      if (this.plinkoMode) {
+        if (gone && units.size === this.prizes.length) {
+          for (const u of units) this.crown(rest.find((b) => this.unit(b) === u), 1);
+          this.endFinal();
+        }
+        return;
+      }
+      if (gone) this.crown(i, units.size + 1);
+      if (units.size === 1) {
+        this.crown(rest[0], 1);
+        this.endFinal();
+      }
+    }
+    crown(i, rank) {
+      const prize = this.plinkoMode ? this.prizes.find((p) => p.ball < 0) : this.prizes.find((p) => p.rank === rank);
+      if (!prize) return;
+      prize.ball = i;
+      this.winners.push({ ball: i, owner: this.owner[i], prize: this.plinkoMode ? null : prize.name, rank: this.plinkoMode ? 0 : rank });
+    }
+    endFinal() {
+      this.champions = this.pocket.filter((b) => this.state[b] === POCKET);
+      if (this.plinkoMode) this.startPlinko(this.winners.map((w) => w.ball));
+      else this.finish();
+    }
+    setStage(stage) {
+      const f = this.final;
+      f.stage = stage;
+      this.emit('stage', { stage });
+      if (this.finalType === 'ship') {
+        this.setRail(Math.min(stage, 3));
+        return;
+      }
+      const segs = this.course.wheel.segs;
+      const wide = this.ballR > 0.33 ? 2 : 1; // 구멍 폭을 공보다 넉넉하게
+      if (stage === 0) return;
+      if (stage <= 3) {
+        const count = stage + 1;
+        const start = this.rand.final.int(segs);
+        f.holes = f.holes.map(() => false);
+        for (let k = 0; k < count; k++) for (let j = 0; j < wide; j++) f.holes[(start + Math.floor((k * segs) / count) + j) % segs] = true;
+        this.paddles.forEach((p, i) => p.setEnabled(stage === 3 || (stage === 2 && i % 2 === 0)));
+      }
+      f.breakAt = this.t;
+      this.applyHoles();
+    }
+    moveShip() {
+      const f = this.final;
+      const target = [0.09, 0.62, 0.95, 1.3, 1.3][Math.max(0, f.stage)];
+      const period = [4, 3.1, 2.7, 2.6, 2.6][Math.max(0, f.stage)];
+      f.amp += (target - f.amp) * (f.stage > 0 ? 0.012 : 0.05);
+      f.phase += DT / period;
+      if (f.stage === 4) {
+        f.spinV = Math.min(1.7, f.spinV + DT * 0.8);
+        f.spin += f.spinV * DT;
+      }
+      f.angle = f.amp * sin(f.phase * TAU) * (f.stage === 4 ? Math.max(0, 1 - f.spinV) : 1) + f.spin;
+      this.device.setNextKinematicRotation(f.angle);
+    }
+    moveWheel() {
+      const f = this.final;
+      const e = this.t - f.t0;
+      let v = 0;
+      if (f.stage === 1) v = 1.5;
+      else if (f.stage === 2) v = Math.floor(e / 4) % 2 ? 1.9 : -1.9;
+      else if (f.stage === 3) v = 2.4;
+      else if (f.stage === 4) {
+        v = 1.6;
+        if (this.t >= f.breakAt) {
+          // 바닥 쪽 조각부터 떨어져 나가 반드시 끝난다.
+          f.breakAt = this.t + 0.45;
+          const segs = this.course.wheel.segs;
+          const down = ((((-PI / 2 - f.angle) / TAU) % 1) + 1) % 1;
+          const at = Math.floor(down * segs);
+          for (let j = -1; j <= 1; j++) f.holes[(at + j + segs) % segs] = true;
+          this.applyHoles();
+          this.emit('break');
+        }
+      }
+      f.spinV += (v - f.spinV) * 0.04;
+      f.angle += f.spinV * DT;
+      this.device.setNextKinematicRotation(f.angle);
+    }
+
+    /* ── 플링코 ──────────────────────────────────────────── */
+    startPlinko(queue) {
+      const p = this.plinko;
+      p.queue = queue.slice();
+      p.left = this.prizes.map((q) => q.name);
+      this.rand.plinko.shuffle(p.left);
+      p.next = this.t + 2.6;
+      p.shiftAt = this.t + LABEL_TIME;
+      this.ballR = FINAL_R;
+      for (const i of this.pocket) if (this.state[i] === POCKET && !queue.includes(i)) this.remove(i, OUT);
+      for (const i of queue) {
+        this.balls[i].setEnabled(false);
+        this.state[i] = GOAL;
+      }
+      this.label();
+      this.setPhase('plinko');
+    }
+    // 남은 상품을 칸에 돌려 채운다. 빈 칸(꽝)은 없다.
+    label() {
+      const p = this.plinko;
+      p.labels = [];
+      for (let k = 0; k < this.course.plinko.slots; k++) p.labels.push(p.left.length ? p.left[(k + p.shift) % p.left.length] : '');
+    }
+    updatePlinko() {
+      const p = this.plinko;
+      const k = this.course.plinko;
+      if (this.t >= p.shiftAt) {
+        p.shiftAt += LABEL_TIME;
+        p.shift++;
+        this.label();
+        this.emit('shift');
+      }
+      if (p.queue.length && this.t >= p.next && p.live.length < 3) {
+        const i = p.queue.shift();
+        p.next = this.t + 2.2;
+        this.colliders[i].setRadius(FINAL_R);
+        this.colliders[i].setCollisionGroups(BALL_GROUPS);
+        this.balls[i].setEnabled(true);
+        this.state[i] = POCKET;
+        this.place(i, this.rand.plinko.range(-5, 5), k.top + 1, this.rand.plinko.range(-2, 2), 0);
+        p.live.push(i);
+        this.stuck[i] = 0;
+        this.best[i] = k.top + 1;
+        this.emit('plinkoDrop', { ball: i });
+      }
+      p.live = p.live.filter((i) => {
+        if (this.y[i] < k.lock - 0.3) {
+          const slot = clamp(Math.floor((this.x[i] + k.hw) / k.slotW), 0, k.slots - 1);
+          const name = p.labels[slot];
+          p.left.splice(p.left.indexOf(name), 1);
+          this.label();
+          const w = this.winners.find((q) => q.ball === i);
+          w.prize = name;
+          p.landed.push({ ball: i, slot, prize: name });
+          this.emit('prize', { ball: i, slot, prize: name });
+          return false;
+        }
+        if (this.y[i] < this.best[i] - 0.4) {
+          this.best[i] = this.y[i];
+          this.stuck[i] = 0;
+        } else if ((this.stuck[i] += DT) > 2) {
+          this.stuck[i] = 0;
+          this.push(i, this.rand.plinko.sign() * 3, 3);
+          this.stats.nudge++;
+        }
+        return true;
+      });
+      if (!p.queue.length && !p.live.length) {
+        p.end = p.end || this.t + 1.6;
+        if (this.t >= p.end) this.finish();
+      }
+    }
+
+    /* ── 조회 ────────────────────────────────────────────── */
+    // 결승에 가까운 공부터. 화면 표시와 카메라에만 쓴다.
+    leaders(count) {
+      const list = [];
+      for (let i = 0; i < this.n; i++) if (this.state[i] === RUN) list.push(i);
+      list.sort((a, b) => this.y[a] - this.y[b] || a - b);
+      return count ? list.slice(0, count) : list;
+    }
+    // 재현 확인용 상태 해시
+    hash() {
+      let h = 2166136261;
+      const add = (v) => { h = Math.imul(h ^ (Math.round(v * 1e4) | 0), 16777619) >>> 0; };
+      for (let i = 0; i < this.n; i++) {
+        add(this.x[i]);
+        add(this.y[i]);
+        add(this.state[i]);
+      }
+      return h;
+    }
+    dispose() {
+      this.queue.free();
+      this.world.free();
+    }
+  }
+
+  return { init, Race, DT, INTRO, HARD_CAP, MIX_TIME, RUN, POCKET, OUT, GOAL, GHOST, FINAL_R };
+});
