@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b1638" />
+    <title>JuryPin Christmas | 크리스마스 구슬 추첨</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect x='19' y='3' width='10' height='8' rx='2' fill='%23f4c430'/%3E%3Ccircle cx='24' cy='28' r='18' fill='%23d62839'/%3E%3Cpath d='M7 25q8 7 17 0t17 0v7q-9 7-17 0t-17 0z' fill='%23fff'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="game/style.css" />
+  </head>
+  <body data-screen="setup">
+    <div class="sky" id="sky"></div>
+
+    <main class="stage" id="stage" aria-label="추첨 화면">
+      <canvas id="canvas"></canvas>
+      <div class="tags" id="tags" aria-hidden="true"></div>
+      <header class="hud">
+        <div class="hud-main">
+          <b id="phase"></b>
+          <span id="hint"></span>
+        </div>
+      </header>
+      <div class="tools">
+        <button type="button" class="icon" id="mute" aria-label="소리 끄기"></button>
+        <button type="button" class="icon" id="exit" aria-label="그만하고 설정으로">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></svg>
+        </button>
+      </div>
+      <canvas id="minimap" aria-hidden="true"></canvas>
+      <div class="finalists" id="finalists"></div>
+    </main>
+
+    <aside class="roster" id="roster" aria-label="명단">
+      <div class="roster-head"><b id="alive"></b><span id="rosterNote"></span></div>
+      <div class="roster-list" id="rosterList"></div>
+      <div class="roster-more" id="rosterMore"></div>
+    </aside>
+
+    <section class="setup" id="setup" aria-label="추첨 설정">
+      <div class="setup-inner">
+        <h1><img src="assets/logo.svg" alt="JuryPin Christmas" width="720" height="270" /></h1>
+        <p class="shared" id="shared" hidden></p>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>참가자 <span id="peopleCount"></span></h2>
+            <div class="row">
+              <button type="button" class="ghost" id="addPerson">참가자 추가</button>
+              <button type="button" class="ghost" id="resetPeople">예시 명단</button>
+            </div>
+          </div>
+          <div class="people" id="people"></div>
+          <div class="row spread">
+            <button type="button" class="ghost" id="bulkOpen" aria-expanded="false" aria-controls="bulk">이름 붙여넣기</button>
+            <div class="row"><span class="dim">모두</span><button type="button" class="ghost" id="allMinus">공 −1</button><button type="button" class="ghost" id="allPlus">공 +1</button></div>
+          </div>
+          <div class="bulk" id="bulk" hidden>
+            <label for="bulkText">한 줄에 한 명씩, 이름은 20자까지 붙여넣으세요. <code>홍길동*3</code>처럼 쓰면 공이 3개예요.</label>
+            <textarea id="bulkText" rows="5" placeholder="홍길동&#10;김철수*3"></textarea>
+            <div class="row"><button type="button" class="ghost" id="bulkAdd">명단에 추가</button><button type="button" class="ghost" id="bulkReplace">명단 바꾸기</button></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>당첨 규칙</h2>
+          <div class="choices" id="modes" role="radiogroup" aria-label="당첨 규칙"></div>
+          <div class="sub" id="finaleRow">
+            <span>결선 장치</span>
+            <div class="pills" id="finale" role="radiogroup" aria-label="결선 장치"></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>상품</h2>
+            <button type="button" class="ghost" id="addPrize">상품 추가</button>
+          </div>
+          <div class="prizes" id="prizes"></div>
+          <div class="sub" id="prizeModeRow">
+            <span>나누는 방법</span>
+            <div class="pills" id="prizeMode" role="radiogroup" aria-label="상품을 나누는 방법"></div>
+            <p class="prize-note" id="prizeNote" aria-live="polite"></p>
+          </div>
+          <label class="check"><input type="checkbox" id="allowRepeat" /> 한 사람이 상품을 여러 개 받을 수 있어요</label>
+        </section>
+
+        <div class="go">
+          <p id="summary" role="status"></p>
+          <button type="button" class="start" id="start">추첨 시작</button>
+        </div>
+        <div class="row center"><button type="button" class="ghost" id="together">1분 뒤 함께 보기 링크 복사</button></div>
+      </div>
+    </section>
+
+    <section class="result" id="result" aria-label="추첨 결과" hidden>
+      <img src="assets/winner.svg" alt="WINNER" width="800" height="232" />
+      <div class="winner" id="winner" role="status"></div>
+      <div class="others" id="others"></div>
+      <div class="row center" id="resultButtons">
+        <button type="button" class="start small" id="again">다시 하기</button>
+        <button type="button" class="ghost" id="toSetup">설정 바꾸기</button>
+        <button type="button" class="ghost" id="copyRace">이 판 링크 복사</button>
+      </div>
+    </section>
+
+    <section class="wait" id="wait" hidden>
+      <img src="assets/logo.svg" alt="JuryPin Christmas" width="720" height="270" />
+      <p id="waitText"></p>
+      <b id="waitTime"></b>
+      <button type="button" class="ghost" id="waitCopy">링크 다시 복사</button>
+      <button type="button" class="ghost" id="waitCancel">취소</button>
+    </section>
+
+    <!-- 설정 카드에 가려지지 않도록 모든 화면 위에 둔다 -->
+    <div class="toast" id="toast" role="status"></div>
+
+    <noscript>자바스크립트를 켜야 추첨을 볼 수 있어요.</noscript>
+    <script src="vendor/three.min.js"></script>
+    <script src="vendor/rapier.js"></script>
+    <script src="assets/bundle.js"></script>
+    <script src="core/rng.js"></script>
+    <script src="core/roster.js"></script>
+    <script src="core/course.js"></script>
+    <script src="core/sim.js"></script>
+    <script src="game/view.js"></script>
+    <script src="game/director.js"></script>
+    <script src="game/audio.js"></script>
+    <script src="game/setup.js"></script>
+    <script src="game/main.js"></script>
+  </body>
+</html>
