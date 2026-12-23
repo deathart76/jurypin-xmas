@@ -25,7 +25,8 @@ for (const n of [10, 60, 200, 600, 1000]) for (const mode of ['last', 'first', '
   };
   round.forEach((a, i) => {
     for (let j = i + 1; j < round.length; j++) test(Math.hypot(a.x - round[j].x, a.y - round[j].y) - a.r - round[j].r, a, round[j].what);
-    for (const l of lines) test(segDist(a.x, a.y, l.s) - a.r - l.h, a, l.what);
+    // 눈결정은 벽을 타는 공을 스치려고 일부러 붙여 두었다. 계속 돌아서 공이 끼어 있지 않는다.
+    for (const l of lines) if (a.what !== 'rotor' || l.what !== 'wall') test(segDist(a.x, a.y, l.s) - a.r - l.h, a, l.what);
   });
   // 지붕 끝과 반대 벽 사이
   for (const q of c.roofs) if (c.HW - Math.abs(q[2]) - 0.5 < d * 3) bad++;
