@@ -28,9 +28,9 @@
   }
   const ROOM = 10;
   const PINS = {
-    jelly: { rest: 1.05, r: 0.55 }, // 젤리: 되튐이 가장 세다
-    ornament: { rest: 0.7, r: 0.45 },
-    cookie: { rest: 0.3, r: 0.6 }, // 진저쿠키: 툭 떨어진다
+    jelly: { rest: 2.3, r: 0.55 }, // 젤리: 되튐이 가장 세다
+    ornament: { rest: 1.7, r: 0.45 },
+    cookie: { rest: 1.8, r: 0.6 }, // 진저쿠키: 큼직하고 통통 튄다
   };
   const KINDS = ['jelly', 'ornament', 'ornament', 'cookie'];
 
@@ -133,31 +133,48 @@
     for (const s of [-1, 1]) ledges.push({ x: s * HW, y: Y.santa + 0.6, side: s, w: 2.3, h: 2.2, porch: true });
 
     const stars = [];
-    for (let i = -2; i <= 2; i++) stars.push({ x: i * 4.5, y: Y.stars - 1.6, r: 1.7, spin: (i % 2 ? -1 : 1) * 1.7, phase: rand.range(0, 1) });
-    for (const x of [-6.75, -2.25, 2.25, 6.75]) stars.push({ x, y: Y.stars - 6.4, r: 1.7, spin: (stars.length % 2 ? -1 : 1) * 1.9, phase: rand.range(0, 1) });
+    for (let i = -2; i <= 2; i++) stars.push({ x: i * 4.5, y: Y.stars - 1.6, r: 1.7, spin: 0, phase: rand.range(0, 1) });
+    for (const x of [-6.75, -2.25, 2.25, 6.75]) stars.push({ x, y: Y.stars - 6.4, r: 1.7, spin: 0, phase: rand.range(0, 1) });
 
-    for (let i = -2; i <= 2; i++) stars.push({ x: i * 4.5, y: Y.stars - 11.4, r: 1.7, spin: (i % 2 ? 1 : -1) * 1.8, phase: rand.range(0, 1) });
+    for (let i = -2; i <= 2; i++) stars.push({ x: i * 4.5, y: Y.stars - 11.4, r: 1.7, spin: 0, phase: rand.range(0, 1) });
+
+    // 별마다 도는 방향과 속도가 다르다. 방향은 줄마다 섞되 한쪽으로 몰리지 않게 하고, 속도는 느림~빠름을 고루 나눠 갖는다.
+    for (const [from, to] of [[0, 5], [5, 9], [9, 14]]) {
+      const n = to - from;
+      const flip = rand.sign();
+      const dirs = rand.shuffle(Array.from({ length: n }, (_, i) => (i % 2 ? -flip : flip)));
+      const speeds = rand.shuffle(Array.from({ length: n }, (_, i) => 0.9 + (2.5 * (i + rand.range(0, 0.6))) / n));
+      for (let i = 0; i < n; i++) stars[from + i].spin = dirs[i] * speeds[i];
+    }
 
     const slats = [];
     for (let i = 0; i < 8; i++) slats.push({ x: -ROOM + 1.25 + i * 2.5, y: Y.floor, half: 1.25, side: i < 4 ? -1 : 1 });
 
-    const plinko = { hw: 8.4, top: Y.plinko, slotW: 2.4, slots: 7, lock: Y.plinko - 15.6, bottom: Y.plinko - 18.4, pins: [], dividers: [] };
-    for (let k = 0; k < 6; k++) for (let i = -4; i <= 4; i++) {
-      const x = i * 2.4 + (k % 2 ? 1.2 : 0);
-      if (Math.abs(x) < plinko.hw - 0.6) plinko.pins.push({ x, y: Y.plinko - 3 - k * 2.2, r: 0.3 });
-    }
+    // 플링코 "선물 공장": 산타 썰매 → 전구 핀 → 도는 별 → 젤리 범퍼 → 전구 핀 → 상품 칸
+    const plinko = { hw: 8.4, top: Y.plinko, slotW: 2.4, slots: 7, lock: Y.plinko - 18.2, bottom: Y.plinko - 21.4, pins: [], stars: [], dividers: [], sleighY: Y.plinko - 2.9 };
+    [5.9, 14.4, 16.6].forEach((d, k) => {
+      for (let i = -4; i <= 4; i++) {
+        const x = i * 2.4 + (k % 2 ? 1.2 : 0);
+        if (Math.abs(x) < 6.9) plinko.pins.push({ x, y: Y.plinko - d, r: 0.32, kind: 'ornament', rest: 1.2 });
+      }
+    });
+    for (const x of [-5.9, -2.6, 2.6, 5.9]) plinko.pins.push({ x, y: Y.plinko - 12, r: 0.8, kind: 'jelly', rest: 1.9 });
+    plinko.pins.push({ x: 0, y: Y.plinko - 12, r: 0.32, kind: 'ornament', rest: 1.2 });
+    [-5.2, 0, 5.2].forEach((x, i) => plinko.stars.push({ x, y: Y.plinko - 8.8, r: 1.5, spin: [2.4, -3.2, 1.7][i] * (i ? 1 : rand.sign()), phase: rand.range(0, 1) }));
     for (let i = 1; i < plinko.slots; i++) plinko.dividers.push(-plinko.hw + i * plinko.slotW);
 
     return {
       HW, ROOM, Y, r, mode, chimney, mouth, walls, roofs, ledges, stars, slats, plinko,
       pins: pins(rand, roofs, ledges, Y, mode),
-      mixers: [{ x: -5, y: -4.7, arm: 3, spin: 2.6 }, { x: 5, y: -4.7, arm: 3, spin: -2.6 }],
-      bumps: [{ x: 0, y: -5.6, r: 0.8 }],
-      rotor: { x: 0, y: mouth + 3, arm: Math.min(1.5, chimney + 0.3), spin: 1.6 },
+      // 큰 팔 둘을 같은 방향으로 돌려야 공이 좌우로 크게 돈다(tools/check-mix.cjs 로 비교).
+      mixers: [{ x: -4.9, y: -4.1, arm: 4.2, spin: 4.4 }, { x: 4.9, y: -4.1, arm: 4.2, spin: 4.4 }],
+      bumps: [],
+      // 날개 끝이 깔때기 벽을 타는 공을 스치도록, 벽과의 틈을 공 반지름의 1.8배로 둔다(1.1413 = 벽 기울기의 빗변 비).
+      rotor: { x: 0, y: mouth + (1.7 + 0.2 + 1.8 * r) * 1.1413 - 0.55 * chimney, arm: 1.7, spin: 2.6, swing: 6 },
       santas: [{ x: -HW + 0.9, y: Y.santa - 1.5, side: -1 }, { x: HW - 0.9, y: Y.santa - 1.5, side: 1 }],
       lanes: [Y.santa - 4.5, Y.santa - 8.5, Y.santa - 12.5],
       pocket: { hw: 3.6, top: Y.gate, bottom: Y.pocket },
-      ship: { x: 0, y: Y.pivot, depth: 5, half: 5, arc: 9, rail: 1 },
+      ship: { x: 0, y: Y.pivot - 0.6, depth: 6.2, half: 6.2, arc: 10.5 },
       wheel: { x: 0, y: Y.pivot - 1, r: 5.2, segs: 36 },
       // 미니맵·카메라가 쓰는 구간 이름
       zones: [

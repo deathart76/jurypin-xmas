@@ -8,12 +8,17 @@
   const R = rapierModule.default || rapierModule;
   const { sin, cos, len, clamp, PI, TAU } = rng;
   const DT = 1 / 60;
-  const GRAVITY = 9; // 눈 속처럼 천천히 떨어져야 눈으로 따라갈 수 있다
-  const DAMPING = 0.9;
+  const GRAVITY = 14; // 공이 빠르게 떨어지되 눈으로 따라갈 수 있는 정도
+  const DAMPING = 0.8;
+  const BOUNCE = 0.6; // 공 탄성. 결선에서는 배 위에서 튀어 나가지 않게 낮춘다
+  const BOUNCE_FINAL = 0.4;
   const MAX_SPEED = 24;
-  const MIX_TIME = 6;
-  const HARD_CAP = 120;
+  const TEMPO = 1.35; // 화면에서 흘려보내는 배속. 물리 계산은 그대로 두고 전체를 빠르게 보여 준다
+  const MIX_TIME = 7;
+  const HARD_CAP = 120 * TEMPO; // 경주가 화면 시간 2분을 넘으면 그때의 순서로 확정한다
+  const GRACE = 2 * TEMPO; // 정원이 찬 뒤 문이 닫히기까지(화면 시간 2초). 이 사이에 들어온 공도 결선에 오른다
   const QUOTA = 5;
+  const MISS = '꽝';
   const INTRO = 10; // 첫 공이 결선 장치에 닿은 뒤 흔들기까지
   const FINAL_R = 0.42;
   const LABEL_TIME = 1.2;
@@ -69,10 +74,14 @@
       this.unit = cfg.allowRepeat ? (b) => b : (b) => this.owner[b];
       this.units = cfg.allowRepeat ? n : new Set(owners).size;
       this.prizes = cfg.prizes.map((p, i) => ({ name: p.name, rank: roster.rankOf(cfg, i), ball: -1 }));
-      this.topRank = Math.max(...this.prizes.map((p) => p.rank));
+      // 플링코는 상품보다 많은 도전자를 올리고, 상품이 다 나가면 남은 도전자는 탈락한다.
+      // 상품은 플링코에서 정해지므로 그 전까지는 이름 없는 도전 자리만 채운다.
       this.plinkoMode = cfg.prizeMode === 'plinko';
+      const spare = clamp(this.units - this.prizes.length - 1, 0, clamp(this.prizes.length, 2, 6));
+      this.seats = this.plinkoMode ? Array.from({ length: this.prizes.length + spare }, (_, i) => ({ name: null, rank: i + 1, ball: -1 })) : this.prizes;
+      this.topRank = Math.max(...this.prizes.map((p) => p.rank));
       this.quota = Math.min(n, Math.max(2, Math.min(Math.ceil(n / 2), QUOTA)));
-      this.needUnits = Math.min(this.units, this.plinkoMode ? this.prizes.length + 1 : Math.max(2, this.topRank));
+      this.needUnits = Math.min(this.units, this.plinkoMode ? this.seats.length + 1 : Math.max(2, this.topRank));
       this.finalType = cfg.finale !== 'auto' ? cfg.finale : this.rand.final.next() < 0.5 ? 'ship' : 'wheel';
 
       this.t = 0;
@@ -84,6 +93,7 @@
       this.order = []; // 결승선 통과 순서(공 번호)
       this.rankCount = 0;
       this.pocket = [];
+      this.closeAt = -1; // 정원이 차면 문 닫을 시각
       this.fallen = []; // 결선에서 떨어진 순서
       this.once = {};
       this.stats = { nudge: 0, hammer: 0, ghost: 0, carry: 0, escape: 0, hardCap: false, zone: {} };
@@ -94,7 +104,7 @@
       this.nextGift = 0;
       this.giftSide = 0;
       this.laneAt = this.course.lanes.map((_, i) => 1 + i * 1.1);
-      this.plinko = { queue: [], live: [], next: 0, labels: [], shift: 0, shiftAt: 0, landed: [] };
+      this.plinko = { left: [], contest: 0, closed: [], sleigh: 0, queue: [], live: [], next: 0, labels: [], shift: 0, shiftAt: 0, landed: [] };
       this.slatOpen = 0;
       this.final = { t0: -1, stage: -1, angle: 0, phase: 0, amp: 0, spin: 0, holes: [], rail: 2, stopAt: -1, spinV: 0 };
       this.few = n < 12;
@@ -132,6 +142,19 @@
       };
       this.segment = segment;
       for (const s of c.walls) segment(s[0], s[1], s[2], s[3], 0.25, undefined, s[1] === s[3] ? 0 : 1);
+      // 벽 두 장이 꺾여 만나는 곳은 바깥쪽이 쐐기처럼 벌어진다. 세게 튕긴 공이 끼어들지 못하게 뒤에서 메운다.
+      for (const a of c.walls) for (const b of c.walls) {
+        if (a[2] !== b[0] || a[3] !== b[1] || !a[2]) continue;
+        const la = len(a[0] - a[2], a[1] - a[3]), lb = len(b[2] - b[0], b[3] - b[1]);
+        const ox = -((a[0] - a[2]) / la + (b[2] - b[0]) / lb), oy = -((a[1] - a[3]) / la + (b[3] - b[1]) / lb);
+        const l = len(ox, oy);
+        if (l < 1e-6 || ox * a[2] <= 0) continue; // 안쪽으로 볼록한 모서리는 틈이 없다
+        // 꼭짓점에 꽂히지 않게 안쪽에 짧은 빗면을 댄다.
+        const cut = Math.min(0.9, la / 3, lb / 3);
+        segment(a[2] + ((a[0] - a[2]) / la) * cut, a[3] + ((a[1] - a[3]) / la) * cut, b[0] + ((b[2] - b[0]) / lb) * cut, b[1] + ((b[3] - b[1]) / lb) * cut, 0.25, undefined, 1);
+        const plug = R.ColliderDesc.ball(1).setTranslation(a[2] + (ox / l) * 1.05, a[3] + (oy / l) * 1.05);
+        w.createCollider(plug.setFriction(0.05).setRestitution(0.35).setRestitutionCombineRule(MAX).setCollisionGroups(wallGroups));
+      }
       for (const q of c.roofs) segment(q[0], q[1], q[2], q[3], 0.25).setFriction(0.03);
       for (const l of c.ledges) {
         const d = R.ColliderDesc.convexHull(new Float32Array([l.x, l.y + l.h / 2, l.x - l.side * l.w, l.y - l.h / 2, l.x, l.y - l.h / 2]));
@@ -155,7 +178,7 @@
         obst(R.ColliderDesc.cuboid(0.16, m.arm), body, 0.5);
         return { body, angle: 0 };
       });
-      this.stars = c.stars.map((s) => {
+      const starBody = (s) => {
         const body = mover(s.x, s.y);
         const pt = (k, r) => [r * cos(PI / 2 + (k * PI) / 5), r * sin(PI / 2 + (k * PI) / 5)];
         const core = [];
@@ -166,7 +189,20 @@
         }
         obst(R.ColliderDesc.convexHull(new Float32Array(core)), body, 0.45);
         return { body, angle: s.phase * TAU };
+      };
+      this.stars = c.stars.map(starBody);
+      this.plinkoStars = c.plinko.stars.map(starBody);
+      // 당첨된 칸을 막는 문. 평소에는 꺼 둔다.
+      this.doors = Array.from({ length: c.plinko.slots }, (_, i) => {
+        const k = c.plinko;
+        const door = obst(R.ColliderDesc.cuboid(k.slotW / 2 - 0.05, 0.12).setTranslation(-k.hw + (i + 0.5) * k.slotW, k.lock - 0.05), undefined, 1.2);
+        door.setEnabled(false);
+        return door;
       });
+      // 산타 썰매: 공이 떨어지는 길목을 오가며 공을 사방으로 튕겨 낸다.
+      this.sleigh = mover(0, c.plinko.sleighY);
+      obst(R.ColliderDesc.cuboid(1.6, 0.3), this.sleigh, 1.3);
+      obst(R.ColliderDesc.ball(0.95).setTranslation(0, 1), this.sleigh, 1.3);
       this.rotor = { body: mover(c.rotor.x, c.rotor.y), angle: 0 };
       for (let k = 0; k < 3; k++) obst(R.ColliderDesc.cuboid(c.rotor.arm, 0.12).setRotation((k * PI) / 3), this.rotor.body, 0.3);
       this.slats = c.slats.map((s) => {
@@ -200,6 +236,7 @@
       const k = c.plinko;
       for (const s of [-1, 1]) segment(s * k.hw, k.top + 4, s * k.hw, k.bottom, 0.2);
       segment(-k.hw, k.bottom, k.hw, k.bottom, 0.2);
+      segment(-k.hw, k.top + 4, k.hw, k.top + 4, 0.2);
       for (const x of k.dividers) {
         w.createCollider(R.ColliderDesc.capsule((k.lock - k.bottom) / 2 - 0.1, 0.1).setTranslation(x, (k.lock + k.bottom) / 2).setFriction(0.02).setRestitution(0.3).setCollisionGroups(wallGroups));
       }
@@ -215,7 +252,7 @@
         this.x[i] = ((i % perRow) - (inRow - 1) / 2) * gap + (row % 2 ? this.r * 0.4 : 0);
         this.y[i] = 0.8 + row * gap;
         const body = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(this.x[i], this.y[i]).setLinearDamping(DAMPING).setAngularDamping(0.6).setCcdEnabled(true).setCanSleep(false));
-        colliders.push(w.createCollider(R.ColliderDesc.ball(this.r).setRestitution(0.42).setFriction(0.08).setDensity(1).setCollisionGroups(BALL_GROUPS), body));
+        colliders.push(w.createCollider(R.ColliderDesc.ball(this.r).setRestitution(BOUNCE).setFriction(0.08).setDensity(1).setCollisionGroups(BALL_GROUPS), body));
         this.balls.push(body);
       }
     }
@@ -285,6 +322,7 @@
         this.updateRunners();
         this.checkGate();
         this.rescue();
+        if (this.phase === 'race' && this.closeAt >= 0 && (this.t >= this.closeAt || !this.state.includes(RUN))) this.closeGate();
         if (this.phase === 'race' && this.t >= HARD_CAP) this.forceFinish();
       } else {
         if (this.gifts.length || this.runners.length || this.balloons.length) this.clearProps();
@@ -357,10 +395,11 @@
       if (this.phase === 'mix' || this.phase === 'race') {
         // 교반 장치는 천천히 돌기 시작해 세지다가, 중간에 한 번 방향을 바꾼다.
         const t = this.t;
-        const k = t < 1 ? t : t < 3.2 ? 1 : t < 3.8 ? 1 - (t - 3.2) / 0.3 : -1;
+        const k = t < 1 ? t : t < 3.9 ? 1 : t < 4.5 ? 1 - (t - 3.9) / 0.3 : -1;
         this.mixers.forEach((m, i) => turn(m, c.mixers[i].spin * k));
         this.stars.forEach((s, i) => turn(s, c.stars[i].spin));
-        turn(this.rotor, c.rotor.spin);
+        // 한 방향으로만 돌면 한쪽 벽의 공을 끝없이 밀어 올린다. 주기마다 방향을 바꿔 놓아 준다.
+        turn(this.rotor, c.rotor.spin * sin((this.t / c.rotor.swing) * TAU));
         if (this.phase === 'race' && this.slatOpen < 1) {
           this.slatOpen = Math.min(1, this.slatOpen + DT / 0.55);
           this.slats.forEach((s, i) => {
@@ -372,6 +411,11 @@
           this.cane.x = 7 * sin((this.t / 3.2) * TAU);
           this.cane.body.setNextKinematicTranslation({ x: this.cane.x, y: c.Y.funnel - 1 });
         }
+      }
+      if (this.phase === 'plinko') {
+        this.plinkoStars.forEach((s, i) => turn(s, c.plinko.stars[i].spin));
+        this.plinko.sleigh = 5.4 * sin(((this.phaseT - 3.2) / 4.4) * TAU); // 공이 내려올 때 가운데를 지난다
+        this.sleigh.setNextKinematicTranslation({ x: this.plinko.sleigh, y: c.plinko.sleighY });
       }
       for (const g of this.runners) {
         g.x += g.v * DT;
@@ -517,11 +561,14 @@
       this.pocket.push(i);
       this.emit('enter', { ball: i, count: this.pocket.length, quota: this.quota });
       const units = new Set(this.pocket.map(this.unit)).size;
-      if (this.pocket.length >= this.quota && units >= this.needUnits) this.closeGate();
+      if (this.closeAt >= 0 || this.pocket.length < this.quota || units < this.needUnits) return;
+      this.closeAt = this.t + GRACE;
+      this.emit('full', { count: this.pocket.length });
     }
     closeGate() {
       this.lid.setEnabled(true);
       for (let i = 0; i < this.n; i++) if (this.state[i] === RUN) this.remove(i, OUT);
+      for (const i of this.pocket) this.colliders[i].setRestitution(BOUNCE_FINAL);
       this.finalR = Math.min(FINAL_R, Math.max(this.r, 1.35 / Math.sqrt(this.pocket.length)));
       this.setPhase('pocket');
       this.emit('close', { balls: this.pocket.slice() });
@@ -533,18 +580,18 @@
       if (!ghost) this.rankCount++;
       this.emit('arrive', { ball: i, rank: ghost ? 0 : this.rankCount });
       if (!ghost) {
-        const prize = this.prizes.find((p) => p.ball < 0 && p.rank === this.rankCount);
+        const prize = this.seats.find((p) => p.ball < 0 && p.rank === this.rankCount);
         if (prize) this.award(prize, i);
       }
-      const left = this.prizes.filter((p) => p.ball < 0);
+      const left = this.seats.filter((p) => p.ball < 0);
       if (!left.length) return this.endRace();
       // 남은 공이 모두 유령이 되어 등수가 비면, 늦게 도착한 순서로 남은 상품을 채운다.
       if (!this.state.some((s) => s === RUN)) this.fillLeft();
     }
     award(prize, i) {
       prize.ball = i;
-      this.winners.push({ ball: i, owner: this.owner[i], prize: this.plinkoMode ? null : prize.name, rank: prize.rank });
-      this.emit('award', { ball: i, rank: prize.rank, prize: this.plinkoMode ? null : prize.name });
+      this.winners.push({ ball: i, owner: this.owner[i], prize: prize.name, rank: prize.rank });
+      this.emit('award', { ball: i, rank: prize.rank, prize: prize.name });
       if (this.cfg.allowRepeat) return;
       for (let j = 0; j < this.n; j++) if (this.state[j] === RUN && this.owner[j] === this.owner[i]) this.state[j] = GHOST;
     }
@@ -556,13 +603,14 @@
         won.add(u);
         return true;
       });
-      for (const p of this.prizes.filter((q) => q.ball < 0).sort((a, b) => b.rank - a.rank)) if (late.length) this.award(p, late.shift());
+      for (const p of this.seats.filter((q) => q.ball < 0).sort((a, b) => b.rank - a.rank)) if (late.length) this.award(p, late.shift());
       this.endRace();
     }
     // 시간 상한: 아래에 있는 공부터 도착한 것으로 친다.
     forceFinish() {
       this.stats.hardCap = true;
       this.emit('blizzard');
+      if (this.closeAt >= 0) return this.closeGate();
       const rest = [];
       for (let i = 0; i < this.n; i++) if (this.state[i] === RUN || this.state[i] === GHOST) rest.push(i);
       rest.sort((a, b) => this.y[a] - this.y[b] || a - b);
@@ -571,6 +619,7 @@
         if (this.mode === 'last') {
           this.place(i, this.rand.rescue.range(-2, 2), this.course.Y.pocket + 1.2);
           this.enterPocket(i);
+          if (this.closeAt >= 0) return this.closeGate();
         } else this.arrive(i);
       }
     }
@@ -581,7 +630,9 @@
       else this.finish();
     }
     finish() {
-      this.winners.sort((a, b) => a.rank - b.rank);
+      // 플링코는 방장이 적은 상품 순서로 보여 준다.
+      if (this.plinkoMode) this.prizes.forEach((p, i) => (this.winners.find((w) => w.prize === p.name && !w.at).at = i + 1));
+      this.winners.sort((a, b) => (this.plinkoMode ? a.at - b.at : a.rank - b.rank));
       this.setPhase('done');
       this.emit('win', { winners: this.winners.slice() });
     }
@@ -654,6 +705,12 @@
           this.pocketFloor.setEnabled(false);
           this.setPhase('final');
           this.emit('drop');
+          // 남은 사람이 플링코 도전 자리보다 많지 않으면 떨어뜨릴 필요가 없다.
+          const units = new Set(this.pocket.map(this.unit));
+          if (this.plinkoMode && units.size <= this.seats.length) {
+            for (const u of units) this.crown(this.pocket.find((b) => this.unit(b) === u), 1);
+            this.endFinal();
+          }
         }
         return;
       }
@@ -698,7 +755,7 @@
       const gone = !units.has(this.unit(i)); // 이 사람의 마지막 공이었는가
       this.emit('splash', { ball: i, x: this.x[i], left: units.size, gone });
       if (this.plinkoMode) {
-        if (gone && units.size === this.prizes.length) {
+        if (gone && units.size === this.seats.length) {
           for (const u of units) this.crown(rest.find((b) => this.unit(b) === u), 1);
           this.endFinal();
         }
@@ -711,10 +768,10 @@
       }
     }
     crown(i, rank) {
-      const prize = this.plinkoMode ? this.prizes.find((p) => p.ball < 0) : this.prizes.find((p) => p.rank === rank);
+      const prize = this.seats.find((p) => (this.plinkoMode ? p.ball < 0 : p.rank === rank));
       if (!prize) return;
       prize.ball = i;
-      this.winners.push({ ball: i, owner: this.owner[i], prize: this.plinkoMode ? null : prize.name, rank: this.plinkoMode ? 0 : rank });
+      this.winners.push({ ball: i, owner: this.owner[i], prize: prize.name, rank: this.plinkoMode ? 0 : rank });
     }
     endFinal() {
       this.champions = this.pocket.filter((b) => this.state[b] === POCKET);
@@ -744,8 +801,8 @@
     }
     moveShip() {
       const f = this.final;
-      const target = [0.09, 0.62, 0.95, 1.3, 1.3][Math.max(0, f.stage)];
-      const period = [4, 3.1, 2.7, 2.6, 2.6][Math.max(0, f.stage)];
+      const target = [0.12, 0.8, 1.15, 1.45, 1.45][Math.max(0, f.stage)];
+      const period = [4.4, 3.3, 3, 2.8, 2.8][Math.max(0, f.stage)];
       f.amp += (target - f.amp) * (f.stage > 0 ? 0.012 : 0.05);
       f.phase += DT / period;
       if (f.stage === 4) {
@@ -784,16 +841,25 @@
     startPlinko(queue) {
       const p = this.plinko;
       p.queue = queue.slice();
+      p.contest = queue.length; // 아직 결과가 안 나온 도전자 수
       p.left = this.prizes.map((q) => q.name);
       this.rand.plinko.shuffle(p.left);
       p.next = this.t + 2.6;
       p.shiftAt = this.t + LABEL_TIME;
       this.ballR = FINAL_R;
       for (const i of this.pocket) if (this.state[i] === POCKET && !queue.includes(i)) this.remove(i, OUT);
-      for (const i of queue) {
+      // 도전자 전원을 꼭대기에 섞어 늘어놓고, 때가 되면 한꺼번에 뿌린다.
+      const k = this.course.plinko;
+      const row = this.rand.plinko.shuffle(queue.slice());
+      const per = Math.min(row.length, 12);
+      row.forEach((i, n) => {
+        this.colliders[i].setRadius(FINAL_R);
+        this.colliders[i].setRestitution(BOUNCE);
+        this.colliders[i].setCollisionGroups(BALL_GROUPS);
         this.balls[i].setEnabled(false);
-        this.state[i] = GOAL;
-      }
+        this.state[i] = POCKET;
+        this.place(i, ((n % per) - (Math.min(per, row.length - n + (n % per)) - 1) / 2) * 1.25, k.top + 1.6 + Math.floor(n / per) * 1.1);
+      });
       this.label();
       this.setPhase('plinko');
     }
@@ -801,35 +867,74 @@
     label() {
       const p = this.plinko;
       p.labels = [];
-      for (let k = 0; k < this.course.plinko.slots; k++) p.labels.push(p.left.length ? p.left[(k + p.shift) % p.left.length] : '');
+      // 도전자가 남은 상품보다 많을 때만 꽝 칸이 섞인다. 수가 같아지면 꽝이 사라져 상품이 반드시 모두 나간다.
+      const miss = p.contest > p.left.length;
+      let n = p.shift;
+      let open = p.shift; // 막힌 칸은 건너뛰고 열린 칸끼리만 돈다
+      for (let k = 0; k < this.course.plinko.slots; k++) {
+        if (!p.left.length || p.closed.includes(k)) p.labels.push('');
+        else if (miss && open++ % 3 === 2) p.labels.push(MISS);
+        else p.labels.push(p.left[n++ % p.left.length]);
+      }
     }
     updatePlinko() {
       const p = this.plinko;
       const k = this.course.plinko;
       if (this.t >= p.shiftAt) {
-        p.shiftAt += LABEL_TIME;
+        // 공이 내려올수록 상품이 빨리 바뀐다.
+        const deep = p.live.reduce((d, i) => Math.max(d, k.top - this.y[i]), 0);
+        p.shiftAt += deep > 13 ? 0.5 : deep > 7 ? 0.8 : LABEL_TIME;
         p.shift++;
         this.label();
         this.emit('shift');
       }
-      if (p.queue.length && this.t >= p.next && p.live.length < 3) {
-        const i = p.queue.shift();
-        p.next = this.t + 2.2;
-        this.colliders[i].setRadius(FINAL_R);
-        this.colliders[i].setCollisionGroups(BALL_GROUPS);
-        this.balls[i].setEnabled(true);
-        this.state[i] = POCKET;
-        this.place(i, this.rand.plinko.range(-5, 5), k.top + 1, this.rand.plinko.range(-2, 2), 0);
-        p.live.push(i);
-        this.stuck[i] = 0;
-        this.best[i] = k.top + 1;
-        this.emit('plinkoDrop', { ball: i });
+      if (p.queue.length && this.t >= p.next) {
+        p.live = p.queue;
+        p.dropAt = this.t;
+        p.queue = [];
+        for (const i of p.live) {
+          this.balls[i].setEnabled(true);
+          this.push(i, this.rand.plinko.range(-5, 5), this.rand.plinko.range(-3, 3));
+          this.stuck[i] = 0;
+          this.best[i] = this.y[i];
+        }
+        this.emit('plinkoDrop', { balls: p.live.slice() });
       }
       p.live = p.live.filter((i) => {
+        if (!p.left.length) return false;
+        const at = clamp(Math.floor((this.x[i] + k.hw) / k.slotW), 0, k.slots - 1);
+        if (p.closed.includes(at) && this.y[i] < k.lock + 0.6 && this.vy[i] < 5) {
+          // 막힌 칸의 문은 공을 다시 위로 튕겨 올린다.
+          if (this.y[i] < k.lock + 0.4) this.place(i, this.x[i], k.lock + 0.5);
+          // 오래 끌면 가장 가까운 열린 칸 쪽으로 튕긴다. 칸의 상품은 계속 돌므로 유불리는 없다.
+          let vx = this.rand.plinko.range(-5, 5);
+          if (this.t - p.dropAt > 7) {
+            let near = -1;
+            for (let j = 0; j < k.slots; j++) if (!p.closed.includes(j) && (near < 0 || Math.abs(j - at) < Math.abs(near - at))) near = j;
+            vx = (near < at ? -1 : 1) * (1.5 + Math.abs(vx));
+          }
+          this.push(i, vx, this.rand.plinko.range(11, 14));
+          this.stuck[i] = 0;
+          this.best[i] = this.y[i] + 8;
+          this.emit('door', { ball: i, slot: at });
+          return true;
+        }
         if (this.y[i] < k.lock - 0.3) {
           const slot = clamp(Math.floor((this.x[i] + k.hw) / k.slotW), 0, k.slots - 1);
           const name = p.labels[slot];
+          p.contest--;
+          if (name === MISS) {
+            this.label();
+            this.winners = this.winners.filter((q) => q.ball !== i);
+            this.emit('miss', { ball: i, slot });
+            this.remove(i, OUT);
+            return false;
+          }
           p.left.splice(p.left.indexOf(name), 1);
+          // 당첨된 칸은 내용을 확정하고 막는다. 상품이 5개까지라 마지막 상품이 나갈 때까지 7칸 중 3칸은 열려 있다.
+          p.closed.push(slot);
+          this.doors[slot].setEnabled(true);
+          this.place(i, this.x[i], k.lock - 0.8);
           this.label();
           const w = this.winners.find((q) => q.ball === i);
           w.prize = name;
@@ -847,6 +952,15 @@
         }
         return true;
       });
+      // 상품이 다 나가면 아직 못 떨어진 도전자는 탈락이다.
+      if (!p.left.length && !p.end) {
+        const rest = this.winners.filter((w) => !w.prize).map((w) => w.ball);
+        for (const i of rest) this.remove(i, OUT);
+        this.winners = this.winners.filter((w) => w.prize);
+        p.queue = [];
+        p.live = [];
+        if (rest.length) this.emit('soldOut', { balls: rest });
+      }
       if (!p.queue.length && !p.live.length) {
         p.end = p.end || this.t + 1.6;
         if (this.t >= p.end) this.finish();
@@ -878,5 +992,5 @@
     }
   }
 
-  return { init, Race, DT, INTRO, HARD_CAP, MIX_TIME, RUN, POCKET, OUT, GOAL, GHOST, FINAL_R };
+  return { init, Race, DT, TEMPO, INTRO, HARD_CAP, MIX_TIME, RUN, POCKET, OUT, GOAL, GHOST, FINAL_R };
 });

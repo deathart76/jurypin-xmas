@@ -7,16 +7,17 @@
   const MAX_PEOPLE = 100;
   const MAX_BALLS_EACH = 100;
   const MAX_BALLS = 1000;
-  const MAX_PRIZES = 10;
+  const MAX_PRIZES = 5;
   const MAX_NAME = 20;
   const DEFAULT_BALLS = 5;
   const DEFAULT_PEOPLE = ['루돌프', '눈사람', '진저맨', '산타', '꼬마요정', '펭귄', '북극곰', '호두병정'];
   const MODES = ['last', 'first', 'nth'];
 
   const clean = (s, max) =>
-    [...String(s == null ? '' : s).replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e]/g, ' ').replace(/\s+/g, ' ').trim()]
+    [...String(s == null ? '' : s).replace(/[\u0000-\u001f\u007f\u200b\u200c\u200e\u200f\u202a-\u202e]/g, ' ').replace(/\s+/g, ' ').trim()]
       .slice(0, max || MAX_NAME)
-      .join('');
+      .join('')
+      .replace(/^\u200d+|\u200d+$/g, ''); // 가족 이모지를 잇는 글자는 남기되 끝에 홀로 남으면 지운다
   const clampInt = (v, a, b, d) => {
     const n = Math.round(Number(v));
     return Number.isFinite(n) ? Math.min(b, Math.max(a, n)) : d;
@@ -80,7 +81,8 @@
     return {
       people: dedupe(people),
       mode: MODES.includes(raw.mode) ? raw.mode : d.mode,
-      prizeMode: raw.prizeMode === 'plinko' ? 'plinko' : 'match',
+      // 플링코는 떨어진 칸이 상품을 정하므로 지정 등수와 함께 쓸 수 없다.
+      prizeMode: raw.prizeMode === 'plinko' && raw.mode !== 'nth' ? 'plinko' : 'match',
       prizes: prizes.length ? prizes : d.prizes,
       allowRepeat: raw.allowRepeat === true,
       finale: ['ship', 'wheel'].includes(raw.finale) ? raw.finale : 'auto',
@@ -98,6 +100,7 @@
     if (!cfg.allowRepeat && cfg.prizes.length > playing) return `상품 ${cfg.prizes.length}개를 나눠 받기에는 참가자가 ${playing}명뿐이에요.`;
     if (cfg.prizes.length > total) return '상품이 공보다 많아요.';
     if (cfg.prizeMode === 'plinko' && cfg.prizes.length < 2) return '플링코는 상품이 2개 이상일 때 고를 수 있어요.';
+    if (cfg.prizeMode === 'plinko' && cfg.prizes.some((p) => p.name === '꽝')) return '플링코에서는 상품 이름을 "꽝"으로 지을 수 없어요.';
     if (cfg.mode === 'nth') {
       const ranks = cfg.prizes.map((p) => p.rank);
       if (new Set(ranks).size !== ranks.length) return '같은 등수에 상품이 두 개 있어요.';
