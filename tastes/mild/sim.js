@@ -1,7 +1,7 @@
 // 규칙과 물리. 화면 없이 step() 만 반복 호출해도 한 판이 끝난다.
 // 화면은 이 객체의 상태를 읽고 events 를 가져갈 뿐, 결과에 영향을 주지 않는다.
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./rng.js'), require('./course.js'), require('./roster.js'), require('../vendor/rapier.js'));
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('../../core/rng.js'), require('./course.js'), require('../../core/roster.js'), require('../../vendor/rapier.js'));
   else (root.XP = root.XP || {}).sim = factory(root.XP.rng, root.XP.course, root.XP.roster, root.RAPIER);
 })(typeof self !== 'undefined' ? self : this, function (rng, courses, roster, rapierModule) {
   'use strict';

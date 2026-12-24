@@ -1,43 +1,15 @@
-// 화면 흐름: 설정 → 추첨 → 결과. 시뮬레이션을 실시간으로 진행시키고 화면·소리·글자를 맞춘다.
+// 얼큰한 맛의 한 판 진행: 시뮬레이션을 실시간으로 진행시키고 화면·소리·글자를 맞춘다. 대기실과 링크는 game/lobby.js 가 맡는다.
 (function () {
   'use strict';
-  const XP = window.XP;
-  const { sim, roster, rng, audio, setup } = XP;
+  const XP = window.XP; // 이 맛만의 이름 공간
+  const { sim, audio, setup } = XP;
   const $ = (id) => document.getElementById(id);
   const { RUN, POCKET, OUT, GOAL, GHOST } = sim;
-  const isFile = location.protocol === 'file:';
-  const query = new URLSearchParams(location.search);
+  const toast = (text, kind, hold) => XP.toast(text, kind, hold);
+  const screen = (name) => XP.screen(name);
   let view = null;
   let game = null;
-  let shared = null; // 링크로 받은 판 {cfg, seed, at}
-  let waitTimer = 0;
 
-  /* ── 공용 ────────────────────────────────────────────── */
-  let toastTimer = 0;
-  let toastHold = 0;
-  // hold: 게임 알림이 덮어쓰지 못하게 붙잡아 둘 시간(ms)
-  function toast(text, kind, hold) {
-    if (!hold && performance.now() < toastHold) return;
-    toastHold = hold ? performance.now() + hold : 0;
-    const t = $('toast');
-    t.textContent = text;
-    t.className = `toast show ${kind || ''}`;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => (t.className = 'toast'), 2400);
-  }
-  XP.toast = toast;
-  function screen(name) {
-    document.body.dataset.screen = name;
-    $('result').hidden = name !== 'result';
-    $('wait').hidden = name !== 'wait';
-    layout();
-  }
-  const SOUND_ON = '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg>';
-  const SOUND_OFF = '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM17 9.5l5 5M22 9.5l-5 5"/></svg>';
-  function paintMute() {
-    $('mute').innerHTML = audio.isMuted() ? SOUND_OFF : SOUND_ON;
-    $('mute').setAttribute('aria-label', audio.isMuted() ? '소리 켜기' : '소리 끄기');
-  }
   function layout() {
     if (!view) return;
     const box = $('stage').getBoundingClientRect();
@@ -57,12 +29,14 @@
     const people = cfg.people.map((p, i) => ({ name: p.name, balls: p.balls, color: setup.cssColor(i) }));
     view.build(race, people);
     view.hero = null;
-    game = { race, people, cfg, seed, acc: 0, over: false, nextRoster: 0, rowY: new Float64Array(people.length).fill(99), outAt: people.map(() => 0), tagged: [], skip: Math.round(((skip || 0) * sim.TEMPO) / sim.DT) };
+    game = { race, people, cfg, seed, acc: 0, over: false, nextRoster: 0, count: 0, notes: [], tagAt: new Map(), rowY: new Float64Array(people.length).fill(99), outAt: people.map(() => 0), tagged: [], skip: Math.round(((skip || 0) * sim.TEMPO) / sim.DT) };
     game.director = new XP.Director(race, view);
     window.__race = race; // 자동 확인 도구가 읽는다
     buildRoster();
     $('finalists').replaceChildren();
     $('tags').replaceChildren();
+    $('notes').replaceChildren();
+    $('countdown').replaceChildren();
     $('toast').className = 'toast';
     screen('play');
     phaseText();
@@ -77,12 +51,6 @@
     game = null;
     audio.stopMusic();
   }
-  function toSetup() {
-    stop();
-    clearTimeout(waitTimer);
-    screen('setup');
-  }
-
   const PHASE = {
     mix: ['눈보라 스노우볼', '공을 섞고 있어요'],
     pocket: ['결선 진출 확정!', '나머지 공은 눈이 되어 사라졌어요'],
@@ -108,6 +76,7 @@
         b = r.plinkoMode ? `선물 공장 도전자 ${r.winners.length} / ${r.seats.length}` : r.mode === 'first' ? (r.prizes.length > 1 ? `당첨 ${r.winners.length} / ${r.prizes.length}` : '가장 먼저 들어가면 우승') : `${r.rankCount ? `지금 ${r.rankCount}등 도착` : '아직 도착한 공 없음'} · 당첨은 ${left.slice(0, 3).join(', ')}등`;
       }
     }
+    paintCount(r);
     if (r.phase === 'final') {
       const wait = (r.final.t0 < 0 ? sim.INTRO : sim.INTRO - (r.t - r.final.t0)) / sim.TEMPO;
       a = r.finalType === 'ship' ? '흔들흔들 바이킹' : '빙글빙글 리스 바퀴';
@@ -158,13 +127,24 @@
         view.burst(e.x, e.y, [XP.BALLOON[e.hue], 0xffffff], e.quiet ? 6 : 16, { speed: 7, life: 0.6 });
         if (!e.quiet && near(e.y)) audio.play('pop', 0.5, 0.85 + Math.random() * 0.4);
         break;
+      case 'bomb':
+        view.blast(e.k);
+        view.burst(e.x, e.y, [0xffd24a, 0xffffff, 0xff4d62, 0xff9a3d], e.left ? 50 : 90, { speed: 12, life: 0.9, size: 0.34, gravity: 5 });
+        if (near(e.y)) audio.play('boom', 0.8, 0.95 + Math.random() * 0.1);
+        if (!near(e.y)) break;
+        if (!g.bombTold) {
+          g.bombTold = true;
+          toast('폭탄볼! 닿으면 둘레 공까지 뒤로 밀려나요', 'hot', 1500);
+        }
+        note(e.x, e.y, pushed(e.hit));
+        break;
       case 'santaStart':
         audio.play('hoho', 0.9);
-        toast('산타가 선물을 던져요!');
+        toast('산타가 선물을 던져요!', 'gold', 1200);
         break;
       case 'throw':
-        view.throwArm(e.side);
-        if (near(r.course.santas[0].y)) audio.play('throw', 0.35);
+        view.throwArm(e.k);
+        if (near(e.y)) audio.play('throw', 0.35);
         break;
       case 'giftGone':
         view.burst(e.x, e.y, [0xffd24a, 0xffffff, 0xff7f95], 8, { speed: 4, life: 0.5 });
@@ -459,6 +439,83 @@
   }
 
   /* ── 이름표 ──────────────────────────────────────────── */
+  // 결선 장치가 흔들리기 전 화면 가운데에 크게 세는 숫자
+  function paintCount(r) {
+    const on = r.phase === 'final' && r.final.t0 >= 0 && !game.over;
+    const left = on ? Math.ceil((sim.INTRO - (r.t - r.final.t0)) / sim.TEMPO) : 0;
+    const n = left > 0 ? Math.min(left, Math.round(sim.INTRO / sim.TEMPO)) : 0;
+    if (game.count === n) return;
+    game.count = n;
+    const digit = document.createElement('b');
+    digit.textContent = n;
+    $('countdown').replaceChildren(...(n ? [digit] : [])); // 새로 넣어 튀어나오는 움직임을 숫자마다 다시 시작한다
+    $('countdown').style.left = `${view.project(0, r.course.Y.pivot)[0].toFixed(0)}px`; // 장치 바로 위
+    if (n) audio.play('tick', 0.9, n <= 3 ? 1.3 : 1);
+  }
+  // 폭탄에 밀린 사람. 셋 이상이면 수로 줄인다.
+  function pushed(hit) {
+    const who = [...new Set(hit.map((i) => game.race.owner[i]))].map((o) => game.people[o].name);
+    if (!who.length) return '펑!';
+    return who.length <= 2 ? `${who.join(', ')} 뒤로!` : `${who[0]} 외 ${who.length - 1}명 뒤로!`;
+  }
+  // 일이 벌어진 자리에 잠깐 뜨는 말
+  function note(x, y, text) {
+    const e = document.createElement('b');
+    e.textContent = text;
+    $('notes').append(e);
+    game.notes.push({ e, x, y, t: performance.now() });
+  }
+  function paintNotes() {
+    const now = performance.now();
+    game.notes = game.notes.filter((n) => {
+      const age = (now - n.t) / 1500;
+      if (age >= 1) {
+        n.e.remove();
+        return false;
+      }
+      const [px, py] = view.project(n.x, n.y + 2 + age * 1.5);
+      const half = n.e.offsetWidth / 2 + 6;
+      // 터진 자리가 화면 밖이면 숨기고, 가장자리에 걸리면 안쪽으로 당긴다.
+      const seen = py > 0 && py < view.h;
+      const top = Math.max(104, Math.min(view.h - 30, py));
+      n.e.style.transform = `translate(${Math.max(half, Math.min(view.w - half, px)).toFixed(1)}px, ${top.toFixed(1)}px) translate(-50%, -50%)`;
+      n.e.style.opacity = !seen ? 0 : age > 0.75 ? (1 - age) * 4 : 1;
+      return true;
+    });
+  }
+  // 결선 이름표: 위로 쌓지 않고 옆으로 펼친다. 붙어 있는 공끼리 묶어 한 줄(넘치면 두세 줄)로 놓고 공까지 선을 긋는다.
+  function spreadTags(tags, zoom) {
+    const room = Math.max(200, view.w * (view.w > 700 ? 0.72 : 0.96));
+    tags.sort((a, b) => a.px - b.px);
+    // 펼친 폭끼리 부딪히는 묶음은 합쳐서 다시 펼친다.
+    const wideOf = (list) => Math.min(room, list.reduce((s, t) => s + t.w + 6, 0));
+    const midOf = (list) => list.reduce((s, t) => s + t.px, 0) / list.length;
+    const groups = [];
+    for (const t of tags) {
+      let list = [t];
+      while (groups.length) {
+        const last = groups[groups.length - 1];
+        if (midOf(list) - midOf(last) >= (wideOf(list) + wideOf(last)) / 2) break;
+        list = groups.pop().concat(list);
+      }
+      groups.push(list);
+    }
+    for (const list of groups) {
+      const top = Math.min(...list.map((t) => t.py));
+      const mid = midOf(list);
+      const rows = Math.ceil(list.reduce((s, t) => s + t.w + 6, 0) / room);
+      for (let q = 0; q < rows; q++) {
+        const row = list.filter((_, n) => n % rows === q);
+        const wide = row.reduce((s, t) => s + t.w + 6, -6);
+        let x = Math.max(4, Math.min(view.w - wide - 4, mid - wide / 2));
+        for (const t of row) {
+          t.x = x + t.w / 2;
+          t.y = list.length > 1 ? top - (12 + q * 36) * zoom : t.py;
+          x += t.w + 6;
+        }
+      }
+    }
+  }
   function paintTags(k) {
     const g = game;
     const r = g.race;
@@ -470,7 +527,7 @@
     if ((r.phase === 'final' || r.phase === 'pocket') && g.director.focus.length > 8) {
       if (!g.riskAt || r.t > g.riskAt) {
         g.riskAt = r.t + 0.8 * sim.TEMPO;
-        g.risk = g.director.focus.slice().sort((p, q) => Math.abs(r.x[q]) - Math.abs(r.x[p])).slice(0, 6);
+        g.risk = g.director.focus.slice().sort((p, q) => Math.abs(r.x[q]) - Math.abs(r.x[p])).filter((p, n, all) => all.findIndex((q) => r.owner[q] === r.owner[p]) === n).slice(0, 6); // 한 사람은 한 번만
       }
       list = g.risk.filter((i) => r.state[i] === POCKET);
     }
@@ -483,30 +540,52 @@
     const tags = list.map((i) => {
       const [x, y] = view.ballPos(i, k);
       const [px, py] = view.project(x, y + (r.phase === 'race' || r.phase === 'mix' ? r.r : r.ballR || r.r) + 0.25);
-      return { i, px, py };
+      const w = ([...g.people[r.owner[i]].name].length * (big ? 19 : 13) + 22) * zoom;
+      return { i, px, py, w, x: px, y: py };
     }).sort((a, b) => b.py - a.py);
+    const spread = r.phase === 'final' || r.phase === 'pocket';
+    if (spread) spreadTags(tags, zoom);
     tags.forEach((t, n) => {
       const e = box.children[n];
       const who = g.people[r.owner[t.i]];
       if (e.textContent !== who.name) e.textContent = who.name;
-      e.className = big ? 'big' : '';
+      e.className = `${big ? 'big' : ''} ${spread ? 'line' : ''}`;
       e.style.borderColor = who.color;
-      const w = ([...who.name].length * (big ? 19 : 13) + 22) * zoom, h = (big ? 32 : 23) * zoom;
-      let y = t.py;
-      for (let tries = 0; tries < 12; tries++) {
+      const w = t.w, h = (big ? 32 : 23) * zoom;
+      let y = t.y, hide = false;
+      if (spread) {
+        // 공이 자리를 바꿀 때 이름표가 튀지 않게 천천히 따라간다.
+        const was = g.tagAt.get(t.i);
+        if (was) {
+          const follow = Math.hypot(t.x - was[0], y - was[1]) > 90 ? 0.4 : 0.18; // 많이 뒤처지면 빨리 따라붙는다
+          t.x = was[0] + (t.x - was[0]) * follow;
+          y = was[1] + (y - was[1]) * follow;
+        }
+        g.tagAt.set(t.i, [t.x, y]);
+        // 공이 화면 아래 진출자 카드 뒤에 있으면 이름표를 띄우지 않는다.
+        hide = t.py > view.h - 64 || y > view.h - 64;
+        const dx = t.px - t.x, dy = t.py - y;
+        e.style.setProperty('--len', `${Math.hypot(dx, dy).toFixed(1)}px`);
+        e.style.setProperty('--turn', `${Math.atan2(-dx, Math.max(1, dy)).toFixed(3)}rad`);
+      } else for (let tries = 0; tries < 12; tries++) {
         const hit = placed.find((q) => Math.abs(q.x - t.px) < (q.w + w) / 2 && Math.abs(q.y - y) < h);
         if (!hit) break;
+        // 같은 사람 이름이 겹치거나 세 층 넘게 쌓이면 아래쪽 공을 가리므로 띄우지 않는다.
+        if (hit.who === who || tries > 1) {
+          hide = true;
+          break;
+        }
         y = hit.y - h - 1;
       }
-      placed.push({ x: t.px, y, w });
-      const x = Math.max(w / 2 + 2, Math.min(view.w - w / 2 - 2, t.px));
+      if (!hide) placed.push({ x: t.x, y, w, who });
+      const x = Math.max(w / 2 + 2, Math.min(view.w - w / 2 - 2, t.x));
       e.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -100%)`;
-      e.style.opacity = y < 20 || y > view.h + 10 ? 0 : 1;
+      e.style.opacity = hide || y < 20 || y > view.h + 10 ? 0 : 1;
     });
   }
 
   /* ── 미니맵 ──────────────────────────────────────────── */
-  const ZONE_TINT = { mix: '#4d64ab', pins: '#2f7d6e', stars: '#6d59b3', balloon: '#4a93cf', santa: '#ad4a6b', slope: '#3d83a8', gate: '#96603f' };
+  const ZONE_TINT = { mix: '#4d64ab', pins: '#2f7d6e', stars: '#6d59b3', balloon: '#4a93cf', santa: '#3a8296', slope: '#3d83a8', gate: '#96603f' };
   let mapBase = null;
   function paintMap(rebuild) {
     const cv = $('minimap');
@@ -548,6 +627,12 @@
       g.stroke();
       g.fillStyle = 'rgba(255,255,255,.4)';
       for (const p of [...c.pins, ...c.stars]) g.fillRect(X(p.x) - dpr * 0.6, Y(p.y) - dpr * 0.6, dpr * 1.4, dpr * 1.4);
+      g.fillStyle = '#ff5a6e';
+      for (const p of c.bombs) {
+        g.beginPath();
+        g.arc(X(p.x), Y(p.y), 2.6 * dpr, 0, 7);
+        g.fill();
+      }
       g.strokeStyle = '#ffd24a';
       g.lineWidth = 2.5 * dpr;
       g.beginPath();
@@ -621,6 +706,7 @@
     if (g.over && Math.random() < dt * 14) view.confetti(look.x, look.y + 6, 8);
     $('sky').style.transform = `translateY(${(-6 * Math.min(1, Math.max(0, (10 - look.y) / 190))).toFixed(2)}%)`;
     paintTags(k);
+    paintNotes();
     if (now > g.nextRoster) {
       g.nextRoster = now + 400;
       paintRoster();
@@ -632,123 +718,11 @@
     }
   }
 
-  /* ── 링크 ────────────────────────────────────────────── */
-  const linkOf = (data) => `${location.origin}${location.pathname}#r=${roster.encode(data)}`;
-  async function copy(text, done) {
-    try {
-      await navigator.clipboard.writeText(text);
-      toast(done);
-    } catch (error) {
-      window.prompt('아래 링크를 복사하세요.', text);
-    }
-  }
-  function readLink() {
-    const m = location.hash.match(/^#r=([\w-]+)$/);
-    const raw = m && roster.decode(m[1]);
-    if (!raw || !raw.cfg) return null;
-    const cfg = roster.normalize(raw.cfg);
-    if (roster.problem(cfg)) return null;
-    return { cfg, seed: Number(raw.seed) >>> 0, at: Number.isFinite(raw.at) ? raw.at : 0 };
-  }
-  // 정해진 시각까지 기다렸다가 모두 같은 판을 동시에 시작한다.
-  function waitFor(data, host) {
-    screen('wait');
-    $('waitText').textContent = host ? '링크를 받은 사람들과 함께 시작해요' : '곧 추첨이 시작돼요';
-    $('waitCopy').hidden = !host;
-    $('waitCopy').onclick = () => copy(linkOf(data), '링크를 복사했어요');
-    clearTimeout(waitTimer);
-    const tick = () => {
-      const left = data.at - Date.now();
-      if (left <= 0) return start(data.cfg, data.seed, Math.max(0, -left / 1000 > 0.5 ? -left / 1000 : 0));
-      $('waitTime').textContent = `${Math.ceil(left / 1000)}`;
-      waitTimer = setTimeout(tick, Math.min(200, left));
-    };
-    tick();
-  }
-  const newSeed = () => {
-    const fixed = query.get('seed');
-    return fixed !== null && fixed !== '' && Number.isFinite(Number(fixed)) ? Number(fixed) >>> 0 : rng.freshSeed();
-  };
-  const copyCfg = () => JSON.parse(JSON.stringify(setup.get()));
-
-  async function boot() {
-    paintMute();
-    setup.init(() => {
-      // 설정을 고치면 받은 판이 아니라 새 판이 된다.
-      if (!shared) return;
-      shared = null;
-      $('shared').hidden = true;
-    });
-    $('together').hidden = $('copyRace').hidden = isFile; // 파일로 열면 남에게 줄 주소가 없다
-    $('start').disabled = true;
-    view = new XP.View($('canvas'));
+  // 맛을 처음 쓸 때 한 번만 준비한다.
+  async function ready(canvas) {
+    view = new XP.View(canvas);
     await Promise.all([sim.init(), view.load()]);
-    setup.render();
-    new ResizeObserver(layout).observe($('stage'));
     requestAnimationFrame(frame);
-
-    $('start').onclick = () => {
-      audio.unlock();
-      const seed = shared ? shared.seed : newSeed();
-      start(copyCfg(), seed);
-    };
-    $('together').onclick = () => {
-      audio.unlock();
-      const data = { cfg: copyCfg(), seed: newSeed(), at: Date.now() + 60000 };
-      copy(linkOf(data), '링크를 복사했어요. 1분 뒤 함께 시작해요');
-      waitFor(data, true);
-    };
-    $('waitCancel').onclick = toSetup;
-    // 잘못 눌러 판을 잃지 않게 두 번 눌러야 그만둔다.
-    let armed = 0;
-    const quit = () => {
-      if (!game || game.over || performance.now() < armed) {
-        armed = 0;
-        $('exit').classList.remove('armed');
-        return toSetup();
-      }
-      armed = performance.now() + 3000;
-      $('exit').classList.add('armed');
-      setTimeout(() => performance.now() >= armed && $('exit').classList.remove('armed'), 3050);
-      toast('한 번 더 누르면 이 판을 그만둬요', 'hot', 2000);
-    };
-    $('exit').onclick = quit;
-    addEventListener('keydown', (e) => {
-      const on = document.body.dataset.screen;
-      if (e.key === 'Escape' && on !== 'setup' && on !== 'wait' && !e.repeat) quit();
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && on === 'setup' && !$('start').disabled) {
-        document.activeElement.blur(); // 고치던 칸의 값을 먼저 반영한다
-        if (!$('start').disabled) $('start').click();
-      }
-    });
-    addEventListener('beforeunload', (e) => {
-      if (game && !game.over && !new URLSearchParams(location.search).has('auto')) e.preventDefault();
-    });
-    $('toSetup').onclick = toSetup;
-    $('again').onclick = () => {
-      audio.unlock();
-      start(game.cfg, newSeed());
-    };
-    $('copyRace').onclick = () => copy(linkOf({ cfg: game.cfg, seed: game.seed }), '이 판을 그대로 볼 수 있는 링크예요');
-    $('mute').onclick = () => {
-      audio.unlock();
-      audio.setMuted(!audio.isMuted());
-      paintMute();
-    };
-    document.addEventListener('pointerdown', () => audio.unlock(), { once: true });
-
-    shared = readLink();
-    if (shared) {
-      setup.set(shared.cfg);
-      if (shared.at > Date.now() - 180000) return waitFor(shared, false);
-      $('shared').hidden = false;
-      $('shared').textContent = '링크로 받은 판이에요. 시작하면 같은 결과가 나와요.';
-    }
-    if (query.get('auto') === '1') start(copyCfg(), newSeed());
   }
-  boot().catch((error) => {
-    console.error('시작하지 못했습니다', error);
-    $('summary').textContent = '이 브라우저에서는 3D 화면을 열 수 없어요. 최신 크롬이나 사파리로 열어 주세요.';
-    $('summary').classList.add('bad');
-  });
+  XP.play = { ready, layout, start, stop, now: () => game };
 })();

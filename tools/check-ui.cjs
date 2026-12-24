@@ -37,7 +37,7 @@ const TYPE = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
   };
   const ready = (page) => page.waitForFunction(() => !document.getElementById('start').disabled);
   const finish = async (page) => {
-    await page.waitForFunction(() => document.body.dataset.screen === 'result', null, { timeout: 60000 });
+    await page.waitForFunction(() => document.body.dataset.screen === 'result', null, { timeout: 90000 });
     // 끝난 뒤에도 공은 구르므로, 판이 끝난 순간에 굳은 값만 비교한다.
     return page.evaluate(() => ({ hash: JSON.stringify([__race.winners, __race.pocket, __race.fallen, __race.order, (__race.t - __race.phaseT).toFixed(4)]), name: document.querySelector('#winner strong').textContent, seed: __race.seed }));
   };
@@ -179,6 +179,46 @@ const TYPE = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
       await finish(other);
     },
   ];
+  // 맛마다: 버튼으로 고르고, 링크로 다시 봐도 같고, 다른 맛을 치른 뒤에도 결과가 그대로인가
+  flows.push(...['순한맛', '얼큰한 맛', '매운맛'].map((name, i) => async () => {
+    const id = ['mild', 'hot', 'fire'][i];
+    const page = await open(`${url}?seed=77`);
+    await ready(page);
+    check('맛 버튼 문구', (await page.locator('#tastes button').allTextContents()).every((t, k) => t.endsWith(['순한맛', '얼큰한 맛', '매운맛'][k])));
+    const run = async (k) => {
+      await page.click(`#tastes button:nth-child(${k + 1})`);
+      await page.click('#start');
+      const out = await finish(page);
+      const board = await page.evaluate(() => [...document.querySelectorAll('canvas.board')].filter((c) => !c.hidden).map((c) => c.dataset.taste).join());
+      await page.waitForSelector('#resultButtons.on');
+      return { ...out, board };
+    };
+    const a = await run(i);
+    check(`${name}: 자기 화면으로 진행`, a.board === id, a.board);
+    await page.click('#copyRace');
+    const link = await page.evaluate(() => navigator.clipboard.readText());
+    await page.click('#toSetup');
+    const b = await run((i + 1) % 3);
+    check(`${name}: 다른 맛과 결과가 다름`, a.hash !== b.hash);
+    await page.click('#toSetup');
+    check(`${name}: 다른 맛을 치른 뒤에도 같은 결과`, (await run(i)).hash === a.hash);
+    const other = await open(link);
+    await ready(other);
+    check(`${name}: 링크에 맛이 담김`, (await other.evaluate(() => XP.setup.get().taste)) === id);
+    await other.click('#start');
+    check(`${name}: 링크로 연 판이 같음`, (await finish(other)).hash === a.hash);
+    if (i) return;
+    // 맛을 고르기 전에 발행한 링크에는 taste 가 없다. 순한맛으로 열려 그때 결과가 나와야 한다.
+    const old = await open(await page.evaluate((v) => {
+      const m = v.match(/#r=(.+)$/)[1];
+      const data = XP.roster.decode(m);
+      delete data.cfg.taste;
+      return v.replace(m, XP.roster.encode(data));
+    }, link));
+    await ready(old);
+    await old.click('#start');
+    check('맛이 없는 옛 링크도 같은 결과', (await finish(old)).hash === a.hash);
+  }));
   await Promise.all(flows.map((f, i) => f().catch((e) => check(`흐름 ${i + 1}`, false, e.message.split('\n')[0]))));
   check('콘솔 오류 0건', errors.length === 0, errors.slice(0, 3).join(' | ') || '0건');
   await browser.close();

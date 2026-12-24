@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const XP = (window.XP = window.XP || {});
-  const GAP = { pin: 0.045, bump: 0.08, pop: 0.06, throw: 0.15, splash: 0.1, enter: 0.05, hoho: 2 };
+  const GAP = { pin: 0.045, bump: 0.08, pop: 0.06, boom: 0.12, throw: 0.15, splash: 0.1, enter: 0.05, hoho: 2 };
   const KEY = 'jurypin-christmas:mute';
   let ctx = null;
   let master = null;

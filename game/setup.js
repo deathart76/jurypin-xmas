@@ -10,6 +10,7 @@
     { id: 'first', icon: '🏁', name: '1등으로 도착', text: '결승 굴뚝에 가장 먼저 들어간 공이 우승해요.' },
     { id: 'nth', icon: '🎯', name: '지정 등수', text: '정해 둔 등수로 들어온 공이 당첨돼요.' },
   ];
+  const TASTES = [['mild', '🍭', '순한맛'], ['hot', '🌶️', '얼큰한 맛'], ['fire', '🔥', '매운맛']];
   const FINALE = [['auto', '아무거나'], ['ship', '바이킹'], ['wheel', '리스 바퀴']];
   const PRIZE_MODE = [['match', '등수대로'], ['plinko', '플링코로 뽑기']];
   let cfg = null;
@@ -128,6 +129,12 @@
       b.classList.toggle('blocked', m.id === 'nth' && cfg.prizeMode === 'plinko');
       b.setAttribute('role', 'radio');
       b.setAttribute('aria-checked', String(cfg.mode === m.id));
+      return b;
+    }));
+    $('tastes').replaceChildren(...TASTES.map(([id, icon, name]) => {
+      const b = el('button', { type: 'button', className: 'choice taste', on: { click: () => { cfg.taste = id; changed(true); } } }, el('span', { className: 'choice-icon' }, icon), el('b', {}, name));
+      b.setAttribute('role', 'radio');
+      b.setAttribute('aria-checked', String(cfg.taste === id));
       return b;
     }));
     $('finaleRow').hidden = cfg.mode !== 'last';

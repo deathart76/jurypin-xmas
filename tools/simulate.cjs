@@ -1,9 +1,8 @@
 // 화면 없이 여러 판을 돌려 판 길이·정체·이탈·공정성을 잰다.
-// 사용법: node tools/simulate.cjs [판수=100] [--people=20] [--balls=30] [--mode=last|first|nth] [--finale=ship|wheel] [--prizes=1] [--rank=3] [--plinko] [--repeat] [--seed=1] [--verbose] [--json=파일]
+// 사용법: node tools/simulate.cjs [판수=100] [--people=20] [--balls=30] [--mode=last|first|nth] [--taste=mild|hot|fire] [--finale=ship|wheel] [--prizes=1] [--rank=3] [--plinko] [--repeat] [--seed=1] [--verbose] [--json=파일]
 const fs = require('node:fs');
 const os = require('node:os');
 const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
-const sim = require('../core/sim.js');
 const roster = require('../core/roster.js');
 
 const arg = (name, d) => {
@@ -38,18 +37,20 @@ async function run(opt) {
 }
 
 async function runLane(opt) {
+  const sim = require(`../tastes/${opt.taste}/sim.js`); // 맛마다 규칙이 따로 있다
   await sim.init();
   const cfg = roster.normalize({
     people: Array.from({ length: opt.people }, (_, i) => ({ name: `참가자${i + 1}`, balls: opt.balls })),
     mode: opt.mode,
     finale: opt.finale,
+    taste: opt.taste,
     prizeMode: opt.plinko ? 'plinko' : 'match',
     allowRepeat: opt.repeat,
     prizes: Array.from({ length: opt.prizes }, (_, i) => ({ name: `상품${i + 1}`, rank: opt.mode === 'nth' ? opt.rank + i : i + 1 })),
   });
   const bad = roster.problem(cfg);
   if (bad) throw new Error(bad);
-  const out = { games: opt.games, times: [], finalists: [], gate: [], final: [], marks: {}, stuck: 0, escape: 0, unfinished: 0, nudge: 0, hammer: 0, ghost: 0, carry: 0, wins: Array(opt.people).fill(0), startX: [], stages: {}, where: {}, slow: [], maxStep: 0 };
+  const out = { games: opt.games, times: [], smash: [], finalists: [], gate: [], final: [], marks: {}, stuck: 0, escape: 0, unfinished: 0, nudge: 0, hammer: 0, ghost: 0, carry: 0, wins: Array(opt.people).fill(0), startX: [], stages: {}, where: {}, slow: [], maxStep: 0 };
   for (let g = opt.lane; g < opt.games; g += opt.lanes) {
     const race = new sim.Race(cfg, opt.seed + g * 7919);
     const x0 = Float64Array.from(race.x);
@@ -76,6 +77,7 @@ async function runLane(opt) {
     for (const k of ['nudge', 'hammer', 'ghost', 'carry']) out[k] += s[k];
     // 화면에서 보는 시간으로 바꿔 적는다(슬로모션 최대 3초는 빠져 있다).
     out.times.push(race.t / sim.TEMPO);
+    if (race.smashed) out.smash.push(race.smashed.size);
     if (race.mode === 'last') out.finalists.push(race.pocket.length);
     for (const k in mark) (out.marks[k] = out.marks[k] || []).push(mark[k] / sim.TEMPO);
     if (race.lastStage !== undefined) out.stages[race.lastStage] = (out.stages[race.lastStage] || 0) + 1;
@@ -94,6 +96,7 @@ function report(o) {
   console.log(`정체(상한 도달) ${o.stuck}판 · 맵 이탈 ${o.escape}판 · 미완료 ${o.unfinished}판`);
   console.log(`구제/판: 눈바람 ${f1(o.nudge / o.games)} · 뿅망치 ${f1(o.hammer / o.games)} · 일시 통과 ${f1(o.ghost / o.games)} · 순록 ${f1(o.carry / o.games)}`);
   if (o.verboseWhere) console.log('구제 위치', Object.entries(o.where).sort((a, b) => b[1] - a[1]).slice(0, 14).map(([k, v]) => `${k}:${v}`).join(' · '));
+  if (o.smash.length) console.log(`깨진 공/판 중앙 ${pct(o.smash, 0.5)} · 최대 ${pct(o.smash, 1)}`);
   if (o.finalists.length) console.log(`결선 진출 공  최소 ${pct(o.finalists, 0)} · 중앙 ${pct(o.finalists, 0.5)} · 90% ${pct(o.finalists, 0.9)} · 최대 ${pct(o.finalists, 1)}`);
   if (Object.keys(o.stages).length) console.log('결선이 끝난 단계', JSON.stringify(o.stages));
   console.log(`최다 당첨 ${Math.max(...o.wins)}회 · 당첨자 출발 x 평균 ${f1(o.startX.reduce((a, b) => a + b, 0) / o.games)}`);
@@ -104,7 +107,7 @@ module.exports = { run, report };
 if (!isMainThread) runLane(workerData).then((o) => parentPort.postMessage(o));
 else if (require.main === module) {
   const opt = {
-    games: Number(process.argv[2]) || 100, people: +arg('people', 20), balls: +arg('balls', 30), mode: arg('mode', 'last'), finale: arg('finale', 'auto'),
+    games: Number(process.argv[2]) || 100, people: +arg('people', 20), balls: +arg('balls', 30), mode: arg('mode', 'last'), finale: arg('finale', 'auto'), taste: arg('taste', 'mild'),
     prizes: +arg('prizes', 1), rank: +arg('rank', 3), plinko: !!arg('plinko', false), repeat: !!arg('repeat', false), seed: +arg('seed', 1), verbose: !!arg('verbose', false),
   };
   run(opt).then((o) => {

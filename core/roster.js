@@ -12,6 +12,7 @@
   const DEFAULT_BALLS = 5;
   const DEFAULT_PEOPLE = ['루돌프', '눈사람', '진저맨', '산타', '꼬마요정', '펭귄', '북극곰', '호두병정'];
   const MODES = ['last', 'first', 'nth'];
+  const TASTES = ['mild', 'hot', 'fire']; // 순한맛, 얼큰한 맛, 매운맛
 
   const clean = (s, max) =>
     [...String(s == null ? '' : s).replace(/[\u0000-\u001f\u007f\u200b\u200c\u200e\u200f\u202a-\u202e]/g, ' ').replace(/\s+/g, ' ').trim()]
@@ -56,6 +57,7 @@
       prizes: [{ name: '크리스마스 선물', rank: 1 }],
       allowRepeat: false,
       finale: 'auto', // auto | ship | wheel
+      taste: 'mild',
     };
   }
 
@@ -86,6 +88,8 @@
       prizes: prizes.length ? prizes : d.prizes,
       allowRepeat: raw.allowRepeat === true,
       finale: ['ship', 'wheel'].includes(raw.finale) ? raw.finale : 'auto',
+      // 맛을 고르기 전에 만든 링크에는 맛이 없다. 그때 규칙인 순한맛으로 열어 같은 결과를 보여 준다.
+      taste: TASTES.includes(raw.taste) ? raw.taste : d.taste,
     };
   }
 
@@ -130,7 +134,7 @@
   const hue = (i) => (i * 0.618034 + 0.02) % 1;
 
   return {
-    MAX_PEOPLE, MAX_BALLS_EACH, MAX_BALLS, MAX_PRIZES, MAX_NAME, DEFAULT_BALLS,
+    TASTES, MAX_PEOPLE, MAX_BALLS_EACH, MAX_BALLS, MAX_PRIZES, MAX_NAME, DEFAULT_BALLS,
     clean, clampInt, dedupe, parse, defaults, normalize, totalBalls, problem, rankOf, encode, decode, hue,
   };
 });

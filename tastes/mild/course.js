@@ -1,6 +1,6 @@
 // 맵 배치. 좌표 숫자만 만들고 물리 엔진·화면에 의존하지 않는다. y 는 위가 +, 공은 아래(-)로 떨어진다.
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./rng.js'));
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('../../core/rng.js'));
   else (root.XP = root.XP || {}).course = factory(root.XP.rng);
 })(typeof self !== 'undefined' ? self : this, function (rng) {
   'use strict';

@@ -1,6 +1,6 @@
 // 스노우볼에서 공이 얼마나 섞이는지 잰다. 출발 자리와 바닥이 열릴 때 자리의 상관(0 이면 완전히 섞임)과 평균 이동 거리를 본다.
-// 사용법: node tools/check-mix.cjs [판수=8]
-const sim = require('../core/sim.js');
+// 사용법: node tools/check-mix.cjs [판수=8] [맛=mild|hot|fire]
+const sim = require(`../tastes/${process.argv[3] || 'mild'}/sim.js`);
 const roster = require('../core/roster.js');
 
 const corr = (a, b) => {

@@ -12,8 +12,9 @@
     <div class="sky" id="sky"></div>
 
     <main class="stage" id="stage" aria-label="추첨 화면">
-      <canvas id="canvas"></canvas>
       <div class="tags" id="tags" aria-hidden="true"></div>
+      <div class="notes" id="notes" aria-hidden="true"></div>
+      <div class="countdown" id="countdown" aria-hidden="true"></div>
       <header class="hud">
         <div class="hud-main">
           <b id="phase"></b>
@@ -59,6 +60,11 @@
             <textarea id="bulkText" rows="5" placeholder="홍길동&#10;김철수*3"></textarea>
             <div class="row"><button type="button" class="ghost" id="bulkAdd">명단에 추가</button><button type="button" class="ghost" id="bulkReplace">명단 바꾸기</button></div>
           </div>
+        </section>
+
+        <section class="card">
+          <h2>맛 선택</h2>
+          <div class="choices" id="tastes" role="radiogroup" aria-label="맛 선택"></div>
         </section>
 
         <section class="card">
@@ -120,12 +126,28 @@
     <script src="assets/bundle.js"></script>
     <script src="core/rng.js"></script>
     <script src="core/roster.js"></script>
-    <script src="core/course.js"></script>
-    <script src="core/sim.js"></script>
-    <script src="game/view.js"></script>
-    <script src="game/director.js"></script>
     <script src="game/audio.js"></script>
     <script src="game/setup.js"></script>
-    <script src="game/main.js"></script>
+    <script src="core/tastes.js"></script>
+    <script>openTaste('mild')</script>
+    <script src="tastes/mild/course.js"></script>
+    <script src="tastes/mild/sim.js"></script>
+    <script src="tastes/mild/view.js"></script>
+    <script src="tastes/mild/director.js"></script>
+    <script src="tastes/mild/play.js"></script>
+    <script>openTaste('hot')</script>
+    <script src="tastes/hot/course.js"></script>
+    <script src="tastes/hot/sim.js"></script>
+    <script src="tastes/hot/view.js"></script>
+    <script src="tastes/hot/director.js"></script>
+    <script src="tastes/hot/play.js"></script>
+    <script>openTaste('fire')</script>
+    <script src="tastes/fire/course.js"></script>
+    <script src="tastes/fire/sim.js"></script>
+    <script src="tastes/fire/view.js"></script>
+    <script src="tastes/fire/director.js"></script>
+    <script src="tastes/fire/play.js"></script>
+    <script>openTaste()</script>
+    <script src="game/lobby.js"></script>
   </body>
 </html>

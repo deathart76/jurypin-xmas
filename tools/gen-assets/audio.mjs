@@ -150,6 +150,8 @@ const FX = {
     [60, 64, 67, 72, 76, 84].forEach((m) => t.bell(1.25, m, 1.5, 0.17));
     for (let i = 0; i < 12; i++) t.sleigh(1.25 + i * 0.1, 0.16);
   }),
+  // 폭탄볼: 낮은 울림 위에 유리 깨지는 소리
+  boom: () => make(0.8, (t) => { t.sweep(0, 0.45, 150, 38, 1); t.hiss(0, 0.5, 1.1, 0.4); [96, 101, 93].forEach((m, i) => t.bell(0.03 + i * 0.05, m, 0.35, 0.16)); }),
 };
 
 export function generateAudio(dir) {

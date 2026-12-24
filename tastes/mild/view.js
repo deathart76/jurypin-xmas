@@ -70,6 +70,10 @@
       this.makeParticles();
       this.makeSnow();
     }
+    // 거리 1 에서 보이는 세로 절반
+    get half() {
+      return Math.tan((this.camera.fov * PI) / 360);
+    }
     async load() {
       await loadTextures(Math.min(8, this.gl.capabilities.getMaxAnisotropy()));
       this.makeMaterials();

@@ -16,8 +16,10 @@
       this.spent = 0;
       this.shake = 0;
       this.leadY = null;
+      this.held = -1; // 지난 프레임에 화면에 담고 있던 선두
       this.focus = [];
       this.real = 0;
+      this.gateUntil = -1; // 이때까지 결선 문 앞을 비춘다
       const s = this.base();
       this.pos = { x: s.x, y: s.y + 6, d: view.distance(s.w, s.h) * 1.5 };
     }
@@ -36,21 +38,31 @@
         case 'pop':
           if (!e.quiet && !this.popped) {
             this.popped = true;
-            this.cut({ prio: 50, dur: 1.1, x: e.x * 0.6, y: e.y, w: 16, h: 13 }, [0.45, 0.4]);
+            this.cut({ prio: 50, dur: 1.1, x: e.x * 0.3, y: e.y, w: 22, h: 18 }, [0.45, 0.4]);
           }
           break;
+        case 'bomb':
+          this.shake = Math.max(this.shake, 0.4);
+          if (!this.bombed) {
+            this.bombed = true;
+            this.cut({ prio: 50, dur: 1.3, x: e.x * 0.5, y: e.y + 4, w: 20, h: 17 }, [0.45, 0.4]);
+          }
+          break;
+        case 'smash':
+          this.shake = Math.max(this.shake, e.carry ? 0.1 : 0.25);
+          break;
         case 'santaStart':
-          this.cut({ prio: 50, dur: 1.5, x: 0, y: c.santas[0].y - 1, w: 25, h: 14 });
+          this.cut({ prio: 60, dur: 2.2, x: 0, y: c.santas[0].y - 1.5, w: 25, h: 14 });
           break;
         case 'enter':
-          if (e.count >= e.quota - 1) this.cut({ prio: 70, dur: 1.6, x: 0, y: c.Y.gate + 1.5, w: 13, h: 11 });
+          if (e.count >= e.quota - 1) this.cut({ prio: 70, dur: 1.6, x: 0, y: c.Y.gate + 4.5, w: 18, h: 18 }); // 깔때기 위에서 굴러오는 공까지 담는다
           break;
         case 'full': // 문이 닫힐 때까지 누가 더 뛰어드는지 보여 준다
-          this.cut({ prio: 75, dur: 2.2, x: 0, y: c.Y.gate + 2, w: 16, h: 13 });
+          this.cut({ prio: 75, dur: 2.2, x: 0, y: c.Y.gate + 5, w: 20, h: 19 });
           break;
         case 'close':
           this.shake = 0.5;
-          this.cut({ prio: 80, dur: 2.1, frame: (t) => (t < 0.7 ? { x: 0, y: c.Y.gate + 0.5, w: 9, h: 8 } : t < 1.5 ? { x: 0, y: c.Y.gate + 15, w: 25, h: 36 } : { x: 0, y: c.Y.gate - 1.6, w: 11, h: 8 }) }, [0.6, 0.3]);
+          this.cut({ prio: 80, dur: 2.1, frame: (t) => (t < 0.7 ? { x: 0, y: c.Y.gate + 0.5, w: 9, h: 8 } : t < 1.5 ? { x: 0, y: c.Y.gate + 12, w: 25, h: 37 } : { x: 0, y: c.Y.gate - 1.6, w: 11, h: 8 }) }, [0.6, 0.3]);
           break;
         case 'drop':
           this.shot = null;
@@ -60,7 +72,7 @@
           break;
         case 'splash':
           this.shake = 0.3;
-          this.cut({ prio: 90, dur: 0.9, x: e.x * 0.5, y: c.Y.water + 6, w: 19, h: 19 }, e.left <= 2 ? [0.4, 0.6] : undefined);
+          this.cut({ prio: 90, dur: 0.9, x: e.x * 0.5, y: c.Y.water + 8, w: 20, h: 23 }, e.left <= 2 ? [0.4, 0.6] : undefined);
           break;
         case 'award':
           this.shake = 0.3;
@@ -111,9 +123,15 @@
       if (r.phase === 'mix') return { x: 0, y: -2.6 + Math.max(0, 2 - r.t) * 1.5, w: 23, h: 17 };
       if (r.phase === 'race') {
         const list = this.focus.filter((i) => r.state[i] === XP.sim.RUN);
-        const y = list.length ? mean(list.map((i) => r.y[i])) : this.leadY || c.Y.pins;
+        // 주목하는 공이 깔때기에 닿으면 문까지 한 화면에 담고, 들어간 뒤에도 잠깐 머문다.
+        // 뒤따르는 공과의 평균만 보면 첫 공이 화면 밖에서 들어가 버린다.
+        if (list.some((i) => r.y[i] < c.Y.funnel - 1)) this.gateUntil = this.real + 0.5;
+        const atGate = this.real < this.gateUntil;
+        const y = atGate ? c.Y.gate + 11.8 : list.length ? mean(list.map((i) => r.y[i])) : this.leadY || c.Y.pins;
         if (this.leadY === null) this.leadY = -6;
-        this.leadY += (y - this.leadY) * 0.05;
+        this.leadY += (y - this.leadY) * (atGate ? 0.12 : 0.05);
+        // 문을 비추는 동안에도 바로 위 산타와 썰매가 함께 보이게 넓게 잡는다.
+        if (atGate) return { x: 0, y: this.leadY - 2, w: 25, h: 28 };
         // 앞으로 지나갈 장애물이 보이도록 선두보다 조금 아래를 본다.
         const near = this.leadY < c.Y.funnel + 4;
         return { x: 0, y: Math.max(this.leadY - 2, c.Y.gate + (near ? 5 : 9)), w: 25, h: near ? 18 : 22 };
@@ -162,6 +180,45 @@
       }
       return this.slow.k;
     }
+    // 앞서가는 공이 화면 밖에서 달리다 불쑥 나타나지 않게, 샷을 늘려 그 공까지 담는다.
+    keep(s) {
+      const i = this.lowest();
+      if (i < 0) return s;
+      const r = this.race;
+      const y = r.y[i];
+      const ahead = y + Math.min(0, r.vy[i]) * 0.25 - 3; // 곧 가 있을 자리까지 미리 담는다
+      let bottom = s.y - s.h / 2, top = s.y + s.h / 2;
+      // 특별 샷이 앞쪽 장치를 비추는 동안 뒤따라오는 선두도 담는다.
+      if (this.shot && y + 2 > top) top = Math.min(y + 2, bottom + 27);
+      if (ahead < bottom) {
+        bottom = ahead;
+        top = Math.min(top, bottom + Math.max(s.h, 27)); // 너무 멀어지면 위쪽을 버리고 선두를 따라간다
+      }
+      const side = Math.max(0, s.w / 2 - 1.5);
+      return Object.assign({}, s, { x: Math.max(r.x[i] - side, Math.min(r.x[i] + side, s.x)), y: (top + bottom) / 2, h: top - bottom });
+    }
+    // 공이 통통 튈 때마다 화면이 위아래로 출렁이지 않게, 조금 올라가는 움직임은 따라가지 않는다.
+    // 화면은 아래로는 바로 따라 내려가고, 위로는 많이 벗어났을 때만 돌아간다.
+    calm(s) {
+      const r = this.race;
+      if (r.phase !== 'race' || this.shot) {
+        this.rising = false;
+        return s;
+      }
+      const up = s.y - this.pos.y;
+      if (up > 5) this.rising = true;
+      else if (up < 0.5) this.rising = false;
+      if (up <= 0 || this.rising) return s;
+      return Object.assign({}, s, { y: this.pos.y });
+    }
+    // 주목하는 공 가운데 가장 앞선 공 번호. 없으면 -1
+    lowest() {
+      const r = this.race;
+      if (r.phase !== 'race') return -1;
+      let low = -1;
+      for (const i of this.focus) if (r.state[i] === XP.sim.RUN && (low < 0 || r.y[i] < r.y[low])) low = i;
+      return low;
+    }
     update(dt) {
       this.real += dt;
       if (this.slow) this.spent += dt;
@@ -169,11 +226,22 @@
       if (this.shot && this.real >= this.shot.until) this.shot = null;
       let s = this.base();
       if (this.shot) s = this.shot.frame ? this.shot.frame(this.shot.dur > 1e6 ? 0 : this.real - this.shot.until + this.shot.dur) : this.shot;
+      s = this.calm(this.keep(s));
       const p = this.pos;
       const k = 1 - Math.exp(-dt * (this.shot ? 6 : 4));
       p.x += (s.x - p.x) * k;
       p.y += (s.y - p.y) * k;
       p.d += (this.view.distance(s.w, s.h) - p.d) * k;
+      // 부드럽게 옮기는 사이에도 보이던 공을 놓치지 않게, 화면 끝에 걸리면 바로 붙는다.
+      const half = p.d * this.view.half;
+      const low = this.lowest();
+      if (low >= 0) {
+        const y = this.race.y[low];
+        p.y = Math.min(p.y, y + half - 1.2);
+        if (low === this.held) p.y = Math.max(p.y, y - half + 1.2);
+        this.held = y < p.y + half - 1.2 + 1e-6 ? low : -1; // 위쪽에 있는 다음 선두에게는 천천히 올라간다
+      }
+      if (this.race.phase === 'pocket') p.y = Math.min(p.y, this.c.Y.pocket + half - 0.6);
       this.shake = Math.max(0, this.shake - dt * 1.2);
       const a = this.shake * this.shake * 1.6;
       return { x: p.x, y: p.y, d: p.d, sx: (Math.random() - 0.5) * a, sy: (Math.random() - 0.5) * a };

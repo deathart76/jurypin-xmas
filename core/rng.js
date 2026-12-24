@@ -27,6 +27,7 @@
   }
 
   const SALT = {
+    ginger: 0x3c6ef372, // 미친 진저맨
     slot: 0x7feb352d, // 출발 자리 순열
     mixer: 0x1b873593, // 교반 장치
     course: 0xc2b2ae35, // 핀 탄성·배치 흔들림
